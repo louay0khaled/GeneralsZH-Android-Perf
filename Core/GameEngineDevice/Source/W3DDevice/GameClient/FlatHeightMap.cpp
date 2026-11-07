@@ -47,6 +47,7 @@
 //-----------------------------------------------------------------------------
 
 #include "W3DDevice/GameClient/FlatHeightMap.h"
+#include "WW3D2/Renderer.h"
 
 #include <stdlib.h>
 #include <assetmgr.h>
@@ -496,7 +497,7 @@ void FlatHeightMapRenderObjClass::Render(RenderInfoClass & rinfo)
 	ShaderClass::Invalidate();
 
 	//	tm.Scale(ObjSpaceExtent);
-	DX8Wrapper::Set_Transform(D3DTS_WORLD,tm);
+	Renderer::Set_Transform(RenderTransform_World,tm);
 
 
 	DX8Wrapper::Set_Material(m_vertexMaterialClass);

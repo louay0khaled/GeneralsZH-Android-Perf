@@ -47,6 +47,7 @@
 //-----------------------------------------------------------------------------
 
 #include "W3DDevice/GameClient/W3DDebugIcons.h"
+#include "WW3D2/Renderer.h"
 
 #include "Common/GlobalData.h"
 #include "GameLogic/GameLogic.h"
@@ -222,7 +223,7 @@ void W3DDebugIcons::Render(RenderInfoClass & rinfo)
 	DX8Wrapper::Apply_Render_State_Changes();
 
 	Matrix3D tm(Transform);
-	DX8Wrapper::Set_Transform(D3DTS_WORLD,tm);
+	Renderer::Set_Transform(RenderTransform_World,tm);
 
 	Int numRect = m_numDebugIcons;
 	static Real offset = 30;
