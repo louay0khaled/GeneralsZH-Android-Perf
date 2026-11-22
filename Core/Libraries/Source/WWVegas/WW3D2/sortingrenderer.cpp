@@ -405,6 +405,37 @@ void SortingRendererClass::Insert_To_Sorting_Pool(SortingNodeStruct* state)
 // ----------------------------------------------------------------------------
 //static unsigned prevLight = 0xffffffff;
 
+static bool Same_Render_State(const RenderStateStruct& a, const RenderStateStruct& b)
+{
+	if (a.shader.Get_Bits() != b.shader.Get_Bits() || a.material != b.material)
+	{
+		return false;
+	}
+
+	for (int i = 0; i < DX8Wrapper::Get_Current_Caps()->Get_Max_Textures_Per_Pass(); ++i)
+	{
+		if (a.Textures[i] != b.Textures[i])
+		{
+			return false;
+		}
+	}
+
+	if (memcmp(&a.world, &b.world, sizeof(a.world)) != 0 ||
+	    memcmp(&a.view, &b.view, sizeof(a.view)) != 0)
+	{
+		return false;
+	}
+
+	if (a.material->Get_Lighting() &&
+	    (memcmp(a.LightEnable, b.LightEnable, sizeof(a.LightEnable)) != 0 ||
+	     memcmp(a.Lights, b.Lights, sizeof(a.Lights)) != 0))
+	{
+		return false;
+	}
+
+	return true;
+}
+
 static void Apply_Render_State(RenderStateStruct& render_state)
 {
 	Renderer::Set_Shader(render_state.shader);
@@ -579,8 +610,6 @@ void SortingRendererClass::Flush_Sorting_Pool()
 					DEBUG_ASSERTCRASH((! _isnan(tis_ptr->z) && _finite(tis_ptr->z)), ("Triangle has invalid center"));
 				}
 			}
-
-			state->min_vertex_index=vertex_array_offset;
 
 			polygon_array_offset+=state->polygon_count;
 			vertex_array_offset+=state->vertex_count;
