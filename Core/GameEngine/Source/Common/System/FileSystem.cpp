@@ -175,6 +175,8 @@ void		FileSystem::reset()
 File*		FileSystem::openFile( const Char *filename, Int access, size_t bufferSize, FileInstance instance )
 {
 	USE_PERF_TIMER(FileSystem)
+	// GeneralsX @feature Codex 25/11/2026 Reject write modes before looking up a loose file or archive entry.
+	if (!File::isValidIndependentStreamAccess(access)) return nullptr;
 	File *file = nullptr;
 
 	if ( TheLocalFileSystem != nullptr )
@@ -212,8 +214,8 @@ File*		FileSystem::openFile( const Char *filename, Int access, size_t bufferSize
 
 	if ( (TheArchiveFileSystem != nullptr) && (file == nullptr) )
 	{
-		// TheSuperHackers @todo Pass 'access' here?
-		file = TheArchiveFileSystem->openFile( filename, 0, instance );
+		// GeneralsX @feature Codex 25/11/2026 Preserve the private cursor request when falling back to an archive.
+		file = TheArchiveFileSystem->openFile( filename, access & File::INDEPENDENT_STREAM, instance );
 	}
 
 	return file;

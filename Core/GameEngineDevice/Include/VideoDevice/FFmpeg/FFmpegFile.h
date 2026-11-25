@@ -30,6 +30,7 @@
 
 #include <Lib/BaseType.h>
 
+#include <cstdint>
 #include <functional>
 #include <vector>
 
@@ -51,12 +52,14 @@ public:
 	explicit FFmpegFile(File *file);
 	~FFmpegFile();
 
-	Bool open(File *file);
+	enum OpenMode { AllStreams, LoopingAudio };
+	Bool open(File *file, OpenMode mode = AllStreams);
+	Bool rewind();
 	void close();
 	void setFrameCallback(FFmpegFrameCallback callback) { m_frameCallback = callback; }
 	void setUserData(void *user_data) { m_userData = user_data; }
 	// Read & decode a packet from the container. Note that we could/should split this step
-	Bool decodePacket();
+	Bool decodePacket(Bool *endOfInput = nullptr);
 	// GeneralsX @bugfix 14/06/2026 TRUE end-of-file reached (av_read_frame==AVERROR_EOF),
 	// as opposed to a transient decode error. Used to detect a finished one-shot stream.
 	Bool isAtEof() const { return m_atEof; }
@@ -67,6 +70,7 @@ public:
 	Int getSizeForSamples(Int numSamples) const;
 	Int getNumChannels() const;
 	Int getSampleRate() const;
+	Int getAudioSampleFormat() const;
 	Int getBytesPerSample() const;
 
 	// Video specific
@@ -88,7 +92,10 @@ private:
 	};
 
 	static Int readPacket(void *opaque, UnsignedByte *buf, Int buf_size);
+	static int64_t seekPacket(void *opaque, int64_t offset, int whence);
 	const FFmpegStream *findMatch(int type) const;
+	Bool decodeFrames(FFmpegStream &stream, const AVPacket *packet);
+	Bool receiveFrames(FFmpegStream &stream);
 
 	Bool						m_atEof = false; ///< GeneralsX: true after av_read_frame hit AVERROR_EOF
 	FFmpegFrameCallback 		m_frameCallback = nullptr; ///< Callback for frame processing
@@ -96,6 +103,7 @@ private:
 	AVIOContext 				*m_avioCtx = nullptr; ///< IO context for AVFormat
 	AVPacket 					*m_packet = nullptr; ///< Current packet
 	std::vector<FFmpegStream> 	m_streams; ///< List of streams in the file
+	Int							m_loopingAudioIndex = -1;
 	File 						*m_file = nullptr;	///< File handle for the file
 	void 						*m_userData = nullptr; ///< User data for the callback
 };
