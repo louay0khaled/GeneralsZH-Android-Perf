@@ -1202,7 +1202,7 @@ void DazzleRenderObjClass::Render_Dazzle(CameraClass* camera)
 		return;
 	}
 
-	DX8Wrapper::Set_Vertex_Buffer(vb_access);
+	Renderer::Set_Vertex_Buffer(vb_access);
 
 	DynamicIBAccessClass ib_access(BUFFER_TYPE_DYNAMIC_DX8,poly_count*3);
 	{
@@ -1225,28 +1225,28 @@ void DazzleRenderObjClass::Render_Dazzle(CameraClass* camera)
 	Renderer::Set_Transform(RenderTransform_Projection,Matrix4x4(true));
 
 	if (halo_poly_count) {
-		DX8Wrapper::Set_Index_Buffer(ib_access,dazzle_vertex_count);
+		Renderer::Set_Index_Buffer(ib_access,dazzle_vertex_count);
 		Renderer::Set_Shader(default_halo_shader);
 		Renderer::Set_Texture(0,types[type]->Get_Halo_Texture());
 		SphereClass sphere(Get_Position(),0.1f);
 
-		DX8Wrapper::Draw_Triangles(0,halo_poly_count,0,vertex_count);
+		Renderer::Draw_Triangles(0,halo_poly_count,0,vertex_count);
 	}
 
 	if (dazzle_poly_count) {
-		DX8Wrapper::Set_Index_Buffer(ib_access,0);
+		Renderer::Set_Index_Buffer(ib_access,0);
 		Renderer::Set_Shader(default_dazzle_shader);
 		Renderer::Set_Texture(0,types[type]->Get_Dazzle_Texture());
 		SphereClass sphere(Vector3(0.0f,0.0f,0.0f),0.0f);
-		DX8Wrapper::Draw_Triangles(0,dazzle_poly_count,0,vertex_count);
+		Renderer::Draw_Triangles(0,dazzle_poly_count,0,vertex_count);
 	}
 
 	if (lensflare_poly_count) {
-		DX8Wrapper::Set_Index_Buffer(ib_access,dazzle_vertex_count+halo_vertex_count);
+		Renderer::Set_Index_Buffer(ib_access,dazzle_vertex_count+halo_vertex_count);
 		Renderer::Set_Shader(default_dazzle_shader);
 		Renderer::Set_Texture(0,lensflare->Get_Texture());
 		SphereClass sphere(Vector3(0.0f,0.0f,0.0f),0.0f);
-		DX8Wrapper::Draw_Triangles(0,lensflare_poly_count,0,vertex_count);
+		Renderer::Draw_Triangles(0,lensflare_poly_count,0,vertex_count);
 	}
 
 	Renderer::Set_Transform(RenderTransform_Projection,old_projection_transform);

@@ -732,8 +732,8 @@ void Render2DClass::Render()
 			mem[i]=Indices[i];
 	}
 
-	DX8Wrapper::Set_Vertex_Buffer(vb);
-	DX8Wrapper::Set_Index_Buffer(ib,0);
+	Renderer::Set_Vertex_Buffer(vb);
+	Renderer::Set_Index_Buffer(ib,0);
 
 	if (IsGrayScale)
 	{	//special case added to draw grayscale non-alpha blended images.
@@ -796,7 +796,7 @@ void Render2DClass::Render()
 #if defined(__ANDROID__)
 	const int gxPrevCat = d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_2D);
 #endif
-	DX8Wrapper::Draw_Triangles(0,Indices.Count()/3,0,Vertices.Count());
+	Renderer::Draw_Triangles(0,Indices.Count()/3,0,Vertices.Count());
 #if defined(__ANDROID__)
 	d3d8gles_SetDrawCategory(gxPrevCat);
 #endif
