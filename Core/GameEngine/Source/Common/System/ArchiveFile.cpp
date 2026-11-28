@@ -152,17 +152,20 @@ void ArchiveFile::getFileListInDirectory(const AsciiString& currentDirectory, co
 
 void ArchiveFile::getFileListInDirectory(const DetailedArchivedDirectoryInfo *dirInfo, const AsciiString& currentDirectory, const AsciiString& searchName, FilenameList &filenameList, Bool searchSubdirectories) const
 {
-	DetailedArchivedDirectoryInfoMap::const_iterator diriter = dirInfo->m_directories.begin();
-	while (diriter != dirInfo->m_directories.end()) {
-		const DetailedArchivedDirectoryInfo *tempDirInfo = &(diriter->second);
-		AsciiString tempdirname;
-		tempdirname = currentDirectory;
-		if ((!tempdirname.isEmpty()) && (!tempdirname.endsWith("\\"))) {
-			tempdirname.concat('\\');
+	// GeneralsX @bugfix fbraz3 29/11/2026 Only list archive subdirectories when asked.
+	if (searchSubdirectories) {
+		DetailedArchivedDirectoryInfoMap::const_iterator diriter = dirInfo->m_directories.begin();
+		while (diriter != dirInfo->m_directories.end()) {
+			const DetailedArchivedDirectoryInfo *tempDirInfo = &(diriter->second);
+			AsciiString tempdirname;
+			tempdirname = currentDirectory;
+			if ((!tempdirname.isEmpty()) && (!tempdirname.endsWith("\\"))) {
+				tempdirname.concat('\\');
+			}
+			tempdirname.concat(tempDirInfo->m_directoryName);
+			getFileListInDirectory(tempDirInfo, tempdirname, searchName, filenameList, searchSubdirectories);
+			diriter++;
 		}
-		tempdirname.concat(tempDirInfo->m_directoryName);
-		getFileListInDirectory(tempDirInfo, tempdirname, searchName, filenameList, searchSubdirectories);
-		diriter++;
 	}
 
 	ArchivedFileInfoMap::const_iterator fileiter = dirInfo->m_files.begin();
