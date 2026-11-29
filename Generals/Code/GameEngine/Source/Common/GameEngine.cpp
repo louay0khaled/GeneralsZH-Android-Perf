@@ -615,7 +615,8 @@ void GameEngine::init()
 		initSubsystem(TheGlobalLanguageData,"TheGlobalLanguageData",MSGNEW("GameEngineSubsystem") GlobalLanguage, nullptr); // must be before the game text
 		TheGlobalLanguageData->parseCustomDefinition();
 		initSubsystem(TheAudio,"TheAudio", createAudioManager(TheGlobalData->m_headless), nullptr);
-		if (!TheAudio->isMusicAlreadyLoaded())
+		// GeneralsX @bugfix fbraz3 28/11/2026 Do not abort headless replay simulation when music files are absent.
+		if (!TheGlobalData->m_headless && !TheAudio->isMusicAlreadyLoaded())
 		{
 			// GeneralsX @bugfix Android port 06/09/2026 This one missing file used
 			// to end the session outright: init ran to completion, the main menu

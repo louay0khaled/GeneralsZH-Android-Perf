@@ -284,15 +284,29 @@ jobs:
             #echo "$OUTPUT" | grep -iE "\[GeneralsX\]|Simulating|Elapsed|CRC|MISMATCH|returned with code|Cannot open replay|FATAL" || true
             echo "$OUTPUT"
 
-            if [ $CODE -eq 0 ]; then
+            HAS_CHECKPOINT=false
+            HAS_CRC_ERROR=false
+            if echo "$OUTPUT" | grep -q "REPLAY_CRC_CHECKPOINT"; then
+              HAS_CHECKPOINT=true
+            fi
+            if echo "$OUTPUT" | grep -qE "REPLAY_CRC_MISMATCH|REPLAY_CRC_NOT_VERIFIED"; then
+              HAS_CRC_ERROR=true
+            fi
+
+            if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = true ] && [ "$HAS_CRC_ERROR" = false ]; then
               PASS=$((PASS + 1))
-              echo "PASS"
-              echo "| \`$NAME\` | PASS | exit 0 |" >> $GITHUB_STEP_SUMMARY
+              CRC_LINE=$(echo "$OUTPUT" | grep "REPLAY_CRC_CHECKPOINT" | head -n 1 | tr '|' '/')
+              echo "PASS ($CRC_LINE)"
+              echo "| \`$NAME\` | PASS | exit 0; $CRC_LINE |" >> $GITHUB_STEP_SUMMARY
             else
               FAIL=$((FAIL + 1))
-              DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|Exiting|FATAL|returned with code|Cannot open replay|FATAL" | tail -3 | tr '\n' ' ' | tr '|' '/')
-              [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
-              echo "FAIL (exit $CODE)"
+              if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = false ]; then
+                DETAIL="exit 0 but no REPLAY_CRC_CHECKPOINT observed (CRC was not compared)"
+              else
+                DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|NOT_VERIFIED|Exiting|FATAL|returned with code|Cannot open replay" | tail -3 | tr '\n' ' ' | tr '|' '/')
+                [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
+              fi
+              echo "FAIL (exit $CODE: $DETAIL)"
               echo "| \`$NAME\` | FAIL | exit $CODE: $DETAIL |" >> $GITHUB_STEP_SUMMARY
             fi
 
@@ -339,15 +353,29 @@ jobs:
             #echo "$OUTPUT" | grep -iE "\[GeneralsX\]|Simulating|Elapsed|CRC|MISMATCH|returned with code|Cannot open replay|FATAL" || true
             echo "$OUTPUT"
 
-            if [ $CODE -eq 0 ]; then
+            HAS_CHECKPOINT=false
+            HAS_CRC_ERROR=false
+            if echo "$OUTPUT" | grep -q "REPLAY_CRC_CHECKPOINT"; then
+              HAS_CHECKPOINT=true
+            fi
+            if echo "$OUTPUT" | grep -qE "REPLAY_CRC_MISMATCH|REPLAY_CRC_NOT_VERIFIED"; then
+              HAS_CRC_ERROR=true
+            fi
+
+            if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = true ] && [ "$HAS_CRC_ERROR" = false ]; then
               PASS=$((PASS + 1))
-              echo "PASS"
-              echo "| \`$NAME\` | PASS | exit 0 |" >> $GITHUB_STEP_SUMMARY
+              CRC_LINE=$(echo "$OUTPUT" | grep "REPLAY_CRC_CHECKPOINT" | head -n 1 | tr '|' '/')
+              echo "PASS ($CRC_LINE)"
+              echo "| \`$NAME\` | PASS | exit 0; $CRC_LINE |" >> $GITHUB_STEP_SUMMARY
             else
               FAIL=$((FAIL + 1))
-              DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|Exiting|FATAL|returned with code|Cannot open replay|FATAL" | tail -3 | tr '\n' ' ' | tr '|' '/')
-              [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
-              echo "FAIL (exit $CODE)"
+              if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = false ]; then
+                DETAIL="exit 0 but no REPLAY_CRC_CHECKPOINT observed (CRC was not compared)"
+              else
+                DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|NOT_VERIFIED|Exiting|FATAL|returned with code|Cannot open replay" | tail -3 | tr '\n' ' ' | tr '|' '/')
+                [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
+              fi
+              echo "FAIL (exit $CODE: $DETAIL)"
               echo "| \`$NAME\` | FAIL | exit $CODE: $DETAIL |" >> $GITHUB_STEP_SUMMARY
             fi
 
@@ -408,15 +436,29 @@ jobs:
             #echo "$OUTPUT" | grep -iE "\[GeneralsX\]|Simulating|Elapsed|CRC|MISMATCH|returned with code|Cannot open replay|FATAL" || true
             echo "$OUTPUT"
 
-            if [ $CODE -eq 0 ]; then
+            HAS_CHECKPOINT=false
+            HAS_CRC_ERROR=false
+            if echo "$OUTPUT" | grep -q "REPLAY_CRC_CHECKPOINT"; then
+              HAS_CHECKPOINT=true
+            fi
+            if echo "$OUTPUT" | grep -qE "REPLAY_CRC_MISMATCH|REPLAY_CRC_NOT_VERIFIED"; then
+              HAS_CRC_ERROR=true
+            fi
+
+            if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = true ] && [ "$HAS_CRC_ERROR" = false ]; then
               PASS=$((PASS + 1))
-              echo "PASS"
-              echo "| \`$NAME\` | PASS | exit 0 |" >> $GITHUB_STEP_SUMMARY
+              CRC_LINE=$(echo "$OUTPUT" | grep "REPLAY_CRC_CHECKPOINT" | head -n 1 | tr '|' '/')
+              echo "PASS ($CRC_LINE)"
+              echo "| \`$NAME\` | PASS | exit 0; $CRC_LINE |" >> $GITHUB_STEP_SUMMARY
             else
               FAIL=$((FAIL + 1))
-              DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|Exiting|FATAL|returned with code|Cannot open replay|FATAL" | tail -3 | tr '\n' ' ' | tr '|' '/')
-              [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
-              echo "FAIL (exit $CODE)"
+              if [ $CODE -eq 0 ] && [ "$HAS_CHECKPOINT" = false ]; then
+                DETAIL="exit 0 but no REPLAY_CRC_CHECKPOINT observed (CRC was not compared)"
+              else
+                DETAIL=$(echo "$OUTPUT" | grep -iE "Error|CRC|MISMATCH|NOT_VERIFIED|Exiting|FATAL|returned with code|Cannot open replay" | tail -3 | tr '\n' ' ' | tr '|' '/')
+                [ -n "$DETAIL" ] || DETAIL="no filtered diagnostics"
+              fi
+              echo "FAIL (exit $CODE: $DETAIL)"
               echo "| \`$NAME\` | FAIL | exit $CODE: $DETAIL |" >> $GITHUB_STEP_SUMMARY
             fi
 

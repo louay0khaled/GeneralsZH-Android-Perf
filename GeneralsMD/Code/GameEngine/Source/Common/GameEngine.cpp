@@ -694,7 +694,8 @@ void GameEngine::init()
 	DEBUG_LOG(("%s", Buf));////////////////////////////////////////////////////////////////////////////
 	#endif/////////////////////////////////////////////////////////////////////////////////////////////
 		initSubsystem(TheAudio,"TheAudio", createAudioManager(TheGlobalData->m_headless), nullptr);
-		if (!TheAudio->isMusicAlreadyLoaded())
+		// GeneralsX @bugfix fbraz3 28/11/2026 Do not abort headless replay simulation when music files are absent.
+		if (!TheGlobalData->m_headless && !TheAudio->isMusicAlreadyLoaded())
 		{
 			// GeneralsX @bugfix Android port 06/09/2026 This one missing file used
 			// to end the session outright: init ran to completion, the main menu
