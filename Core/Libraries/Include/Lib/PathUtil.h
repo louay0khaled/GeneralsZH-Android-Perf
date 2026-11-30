@@ -62,3 +62,30 @@ inline const wchar_t* getExtension(const wchar_t* path)
 
 	return lastDot;
 }
+
+// GeneralsX @bugfix fbraz3 29/11/2026 Path separator helpers used by FileSystem::normalizePathSeparators.
+inline char getNativePathSeparator()
+{
+#ifdef _WIN32
+	return '\\';
+#else
+	return '/';
+#endif
+}
+
+inline bool isPathSeparator(char c)
+{
+	return c == '/' || c == '\\';
+}
+
+// Copies a game-data path using native separators. Output needs strlen(path) + 1 bytes.
+inline void normalizePathSeparators(char* output, const char* path)
+{
+	const char separator = getNativePathSeparator();
+	while (*path)
+	{
+		*output++ = isPathSeparator(*path) ? separator : *path;
+		++path;
+	}
+	*output = 0;
+}
