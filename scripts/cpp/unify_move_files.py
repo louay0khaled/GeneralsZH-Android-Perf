@@ -591,6 +591,9 @@ def main():
     #unify_file(Game.ZEROHOUR, "GameEngine/Source/GameClient/GUI/GUICallbacks/ControlBarPopupDescription.cpp", Game.CORE, "GameEngine/Source/GameClient/GUI/GUICallbacks/ControlBarPopupDescription.cpp")
     #unify_file(Game.ZEROHOUR, "GameEngineDevice/Source/W3DDevice/GameClient/GUI/GUICallbacks/W3DControlBar.cpp", Game.CORE, "GameEngineDevice/Source/W3DDevice/GameClient/GUI/GUICallbacks/W3DControlBar.cpp")
 
+    #unify_file(Game.ZEROHOUR, "GameEngine/Include/GameClient/Eva.h", Game.CORE, "GameEngine/Include/GameClient/Eva.h")
+    #unify_file(Game.ZEROHOUR, "GameEngine/Source/GameClient/Eva.cpp", Game.CORE, "GameEngine/Source/GameClient/Eva.cpp")
+
     return
 
 
