@@ -30,6 +30,7 @@
 #pragma once
 
 #include "Lib/BaseTypeCore.h"
+#include "Lib/BaseFunctions.h"
 #include "Lib/trig.h"
 #include <string.h>
 #include <math.h>
