@@ -2065,13 +2065,20 @@ static void gxTraceDisplayDrawPhase(double preRTTUs, double waterShadowRTTUs,
 		// present = mouse/debug draw + WW3D::End_Render() (the actual swap).
 		// Split out of the old single "uiPresent" number -- see the comment at
 		// gxdT3b's assignment above for why.
-		GX_PERF_TRACE("[GX-PERF-DISPLAY] frames=%d preRTT=%.2fms waterShadowRTT=%.2fms mainScene=%.2fms uiWidgets=%.2fms present=%.2fms\n",
+		// GeneralsZH-Android-Perf v0.1: name the governor's state next
+		// to the phase split, so one line says both what the frame cost
+		// and what the governor had already shed to pay for it.
+		const DynamicGameLODLevel gxLod = TheGameLODManager ? TheGameLODManager->getDynamicLODLevel() : DYNAMIC_GAME_LOD_UNKNOWN;
+		GX_PERF_TRACE("[GX-PERF-DISPLAY] frames=%d preRTT=%.2fms waterShadowRTT=%.2fms mainScene=%.2fms uiWidgets=%.2fms present=%.2fms lod=%s scale=%d%%\n",
 			s_frames,
 			s_preRTTUs / 1000.0 / s_frames,
 			s_waterShadowRTTUs / 1000.0 / s_frames,
 			s_mainSceneUs / 1000.0 / s_frames,
 			s_uiWidgetsUs / 1000.0 / s_frames,
-			s_presentUs / 1000.0 / s_frames);
+			s_presentUs / 1000.0 / s_frames,
+			(gxLod >= DYNAMIC_GAME_LOD_LOW && gxLod < DYNAMIC_GAME_LOD_COUNT)
+				? TheGameLODManager->getDynamicGameLODLevelName(gxLod) : "?",
+			DX8Wrapper::GX_GetRenderScalePercent());
 		GX_PERF_TRACE("[GX-PERF-PRERTT] frames=%d views=%.2fms particles=%.2fms | particles alive=%u (field %u) systems=%u\n",
 			s_frames,
 			(s_preRTTUs - s_particleUpdateUs) / 1000.0 / s_frames,
@@ -2117,6 +2124,47 @@ void W3DDisplay::draw()
 	else
 	{	//if dynamic LOD is turned off, force highest LOD
 		TheGameLODManager->setDynamicLODLevel(DYNAMIC_GAME_LOD_VERY_HIGH);
+	}
+
+	// GeneralsZH-Android-Perf v0.1 frame governor: dynamic LOD sheds
+	// particles/shadows, but a fill-bound frame needs fewer pixels.
+	// Every 60 draws, judge the smoothed frame rate: below 55 fps step
+	// the GLES render scale down (100 -> 85 -> 70 -> 55, HUD stays at
+	// full resolution); above 85 fps for three evaluations in a row
+	// step back up. On the DXVK backend the scale call is inert and
+	// the LOD tiers above carry the whole governor. The step is
+	// applied here, before this frame renders, so the virtual
+	// backbuffer resize never lands mid-frame. gx_nogovernor.txt
+	// disables the whole governor for an A/B run.
+	if (GXTrace::isGovernorEnabled())
+	{
+		static int s_govEvalCounter = 0;
+		static int s_govStep = 3;	// index into kGovSteps: start at 100%
+		static int s_govUpStreak = 0;
+		static const int kGovSteps[4] = { 55, 70, 85, 100 };
+		if (++s_govEvalCounter >= 60)
+		{
+			s_govEvalCounter = 0;
+			if (m_averageFPS < 55.0f && s_govStep > 0)
+			{
+				--s_govStep;
+				s_govUpStreak = 0;
+				DX8Wrapper::GX_SetRenderScalePercent(kGovSteps[s_govStep]);
+			}
+			else if (m_averageFPS > 85.0f && s_govStep < 3)
+			{
+				if (++s_govUpStreak >= 3)
+				{
+					s_govUpStreak = 0;
+					++s_govStep;
+					DX8Wrapper::GX_SetRenderScalePercent(kGovSteps[s_govStep]);
+				}
+			}
+			else
+			{
+				s_govUpStreak = 0;
+			}
+		}
 	}
 
 	if (TheGlobalData->m_terrainLOD == TERRAIN_LOD_AUTOMATIC && TheTerrainRenderObject)

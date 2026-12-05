@@ -100,6 +100,34 @@ namespace GXTrace
 		return enabled;
 	}
 
+	// GeneralsZH-Android-Perf v0.1: the frame governor (dynamic-LOD
+	// thresholds tuned for a 90 fps target plus the GLES render-scale
+	// steps) is ON by default; this is its kill switch, same marker-file
+	// pattern as the opt-ins above but inverted. GX_NOGOVERNOR set to
+	// anything but empty/"0", or a "gx_nogovernor.txt" file in the game
+	// data folder, turns the governor off for an A/B run.
+	inline bool computeGovernorDisabled()
+	{
+		const char *env = getenv("GX_NOGOVERNOR");
+		if (env != nullptr && env[0] != '\0' && env[0] != '0') {
+			return true;
+		}
+
+		FILE *marker = fopen("gx_nogovernor.txt", "r");
+		if (marker != nullptr) {
+			fclose(marker);
+			return true;
+		}
+
+		return false;
+	}
+
+	inline bool isGovernorEnabled()
+	{
+		static const bool enabled = !computeGovernorDisabled();
+		return enabled;
+	}
+
 	// GeneralsX @feature Android port 09/09/2026 A third, separate opt-in, for the
 	// [GX-AUDIO] instrumentation. Chasing the silent intro movies and the fragmenting
 	// loading music took several device sessions, and every one of them needed a log
