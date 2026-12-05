@@ -1287,11 +1287,22 @@ static void gxTraceEngineUpdatePhase(
 	static double s_prevAvgMs = 0.0;
 	static int s_hitches = 0;
 	static double s_worstMs = 0.0, s_worstPhases[6] = {};
+	// GeneralsZH-Android-Perf v0.1: the average hides the tail a
+	// player actually feels. Keep the last 240 frame times and report
+	// their p95 next to the average: 11.1 ms is the 90 fps budget,
+	// 8.3 ms the 120 fps one.
+	static double s_frameRing[240] = {};
+	static int s_ringPos = 0;
+	static int s_ringCount = 0;
 
 	{
 		const std::chrono::steady_clock::time_point frameEnd = std::chrono::steady_clock::now();
 		if (s_lastFrame.time_since_epoch().count() != 0) {
 			const double frameMs = std::chrono::duration<double, std::milli>(frameEnd - s_lastFrame).count();
+			s_frameRing[s_ringPos] = frameMs;
+			s_ringPos = (s_ringPos + 1) % 240;
+			if (s_ringCount < 240)
+				++s_ringCount;
 			if (s_prevAvgMs > 0.0 && frameMs > 25.0 && frameMs > s_prevAvgMs * 1.8)
 				++s_hitches;
 			if (frameMs > s_worstMs) {
@@ -1316,9 +1327,31 @@ static void gxTraceEngineUpdatePhase(
 	double elapsedUs = std::chrono::duration<double, std::micro>(now - s_windowStart).count();
 	if (elapsedUs >= 1'000'000.0 && s_frames > 0)
 	{
-		GX_PERF_TRACE("[GX-PERF] frames=%d avgFrameMs=%.2f radar=%.2fms audio=%.2fms client=%.2fms network=%.2fms logic=%.2fms step=%.2fms\n",
+		double p95FrameMs = 0.0;
+		if (s_ringCount > 0)
+		{
+			// Insertion sort of at most 240 values, once a second.
+			double sorted[240];
+			for (int i = 0; i < s_ringCount; ++i)
+				sorted[i] = s_frameRing[i];
+			for (int i = 1; i < s_ringCount; ++i)
+			{
+				const double v = sorted[i];
+				int j = i - 1;
+				while (j >= 0 && sorted[j] > v)
+				{
+					sorted[j + 1] = sorted[j];
+					--j;
+				}
+				sorted[j + 1] = v;
+			}
+			p95FrameMs = sorted[(int)(s_ringCount * 0.95) < s_ringCount ? (int)(s_ringCount * 0.95) : s_ringCount - 1];
+		}
+
+		GX_PERF_TRACE("[GX-PERF] frames=%d avgFrameMs=%.2f p95FrameMs=%.2f radar=%.2fms audio=%.2fms client=%.2fms network=%.2fms logic=%.2fms step=%.2fms\n",
 			s_frames,
 			(elapsedUs / 1000.0) / s_frames,
+			p95FrameMs,
 			s_radarUs / 1000.0 / s_frames,
 			s_audioUs / 1000.0 / s_frames,
 			s_clientUs / 1000.0 / s_frames,
