@@ -21,6 +21,9 @@
 #include "simplevec.h"
 #include "dx8renderer.h"
 #include "dx8wrapper.h"
+
+// GeneralsX @bugfix Muse 06/12/2026 Include Renderer.h: this TU calls Renderer:: capability queries (Android CI: use of undeclared identifier 'Renderer').
+#include "Renderer.h"
 #include "dx8caps.h"
 #include "textureloader.h"
 #include "texture.h"

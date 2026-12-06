@@ -45,6 +45,9 @@
 #include "mesh.h"
 #include "dx8wrapper.h"
 
+// GeneralsX @bugfix Muse 06/12/2026 Include Renderer.h: this header calls Renderer:: draw methods (Android CI: use of undeclared identifier 'Renderer' in meshmdl.cpp).
+#include "Renderer.h"
+
 class DX8PolygonRendererClass;
 class DX8TextureCategoryClass;
 

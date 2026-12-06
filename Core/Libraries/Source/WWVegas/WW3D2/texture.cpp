@@ -50,6 +50,9 @@
 #include <cstring>
 #endif
 #include "dx8wrapper.h"
+
+// GeneralsX @bugfix Muse 06/12/2026 Include Renderer.h: this TU calls Renderer:: capability queries (Android CI: use of undeclared identifier 'Renderer').
+#include "Renderer.h"
 #include "TARGA.h"
 #include <nstrdup.h>
 #include "w3d_file.h"
