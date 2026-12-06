@@ -3,22 +3,14 @@
 
 #include "d3dx8core.h"
 #include <cstdint>	// GeneralsX @bugfix Android port 16/09/2026 uint16_t/uint32_t
-						// below (the MinGW/Apple manual box-filter fallback) used to
-						// come in transitively via gli.hpp; the MinGW branch doesn't
-						// include that anymore.
+						// used by the surface helpers below.
 
-// GeneralsX @build felipebraz 20/06/2025 GLI causes make_vec4 ambiguity with Apple Clang (GLM version mismatch).
-// On macOS, exclude GLI and use stub implementations for the surface scaling path.
-// GeneralsX @bugfix Android port 16/09/2026 MinGW-w64/GCC hits the same
-// gli/glm make_vec4 overload ambiguity the Apple Clang branch below was
-// already written for (gli::generate_mipmaps's cube-array template path
-// pulls in gli::make_vec4 and glm::make_vec4 together, and D3D8 never had
-// texture cube arrays to begin with -- gli instantiates that path anyway).
-// Route MinGW through the same manual box-filter fallback.
-#if !defined(__APPLE__) && !defined(__MINGW32__)
-#include <gli/gli.hpp>
-#include <gli/generate_mipmaps.hpp>
-#endif
+// GeneralsZH-Android-Perf v0.2.1: surface blits go through the upstream
+// d3dx8surface helpers (DXT decode, format conversion, sub-rect copy/scale).
+// The GLI mip-generation path that used to live here only handled
+// same-format copies and rejected every cross-format blit, which silently
+// emptied the particle texture atlas on device (see D3DXLoadSurfaceFromSurface).
+#include "d3dx8_surface.h"
 
 HRESULT WINAPID3DXGetErrorStringA(HRESULT hr, LPSTR pBuffer, UINT BufferLen)
 {
@@ -75,6 +67,73 @@ D3DXCreateTextureFromFileExA(
 	return D3DERR_INVALIDCALL;
 }
 
+// GeneralsZH-Android-Perf v0.2.1: rewired to the upstream d3dx8surface
+// blit (d3dx8_surface.h). The previous implementation returned
+// D3DERR_INVALIDCALL for every cross-format copy and ignored sub-rects,
+// which silently emptied every particle-atlas cell (DXT source into an
+// A8R8G8B8 page) and left v0.2 particles invisible on device.
+// blitSurface covers the cases this engine needs: exact sub-rect copies,
+// DXT1-5 decode into uncompressed destinations, format conversion, and
+// scaling (2:1 box reduction for mip generation, bilinear otherwise).
+// ColorKey is not applied (the previous implementation ignored it too;
+// all callers pass 0).
+namespace
+{
+
+d3dx8surface::Format MapD3DFormat(D3DFORMAT format)
+{
+	switch (format)
+	{
+		case D3DFMT_A8R8G8B8: return d3dx8surface::FMT_A8R8G8B8;
+		case D3DFMT_X8R8G8B8: return d3dx8surface::FMT_X8R8G8B8;
+		case D3DFMT_R8G8B8: return d3dx8surface::FMT_R8G8B8;
+		case D3DFMT_R5G6B5: return d3dx8surface::FMT_R5G6B5;
+		case D3DFMT_A1R5G5B5: return d3dx8surface::FMT_A1R5G5B5;
+		case D3DFMT_X1R5G5B5: return d3dx8surface::FMT_X1R5G5B5;
+		case D3DFMT_A4R4G4B4: return d3dx8surface::FMT_A4R4G4B4;
+		case D3DFMT_X4R4G4B4: return d3dx8surface::FMT_X4R4G4B4;
+		case D3DFMT_A8: return d3dx8surface::FMT_A8;
+		case D3DFMT_L8: return d3dx8surface::FMT_L8;
+		case D3DFMT_A8L8: return d3dx8surface::FMT_A8L8;
+		case D3DFMT_DXT1: return d3dx8surface::FMT_DXT1;
+		case D3DFMT_DXT2: return d3dx8surface::FMT_DXT2;
+		case D3DFMT_DXT3: return d3dx8surface::FMT_DXT3;
+		case D3DFMT_DXT4: return d3dx8surface::FMT_DXT4;
+		case D3DFMT_DXT5: return d3dx8surface::FMT_DXT5;
+		default: return d3dx8surface::FMT_UNKNOWN;
+	}
+}
+
+d3dx8surface::Rect MapRect(const RECT *rect, UINT width, UINT height)
+{
+	d3dx8surface::Rect mapped;
+	if (rect != nullptr)
+	{
+		mapped.left = rect->left < 0 ? 0u : (uint32_t)rect->left;
+		mapped.top = rect->top < 0 ? 0u : (uint32_t)rect->top;
+		mapped.right = rect->right < 0 ? 0u : (uint32_t)rect->right;
+		mapped.bottom = rect->bottom < 0 ? 0u : (uint32_t)rect->bottom;
+	}
+	else
+	{
+		mapped.left = 0;
+		mapped.top = 0;
+		mapped.right = width;
+		mapped.bottom = height;
+	}
+	if (mapped.right > width)
+	{
+		mapped.right = width;
+	}
+	if (mapped.bottom > height)
+	{
+		mapped.bottom = height;
+	}
+	return mapped;
+}
+
+} // namespace
+
 HRESULT WINAPI
 D3DXLoadSurfaceFromSurface(
 	LPDIRECT3DSURFACE8 pDestSurface,
@@ -86,178 +145,66 @@ D3DXLoadSurfaceFromSurface(
 	DWORD Filter,
 	D3DCOLOR ColorKey)
 {
+	if (pDestSurface == nullptr || pSrcSurface == nullptr)
+	{
+		return D3DERR_INVALIDCALL;
+	}
+
 	D3DSURFACE_DESC descSrc;
 	D3DSURFACE_DESC descDest;
-
-	//DEBUG_ASSERTCRASH(pDestPalette == NULL);
-
 	pSrcSurface->GetDesc(&descSrc);
 	pDestSurface->GetDesc(&descDest);
 
-	if (descSrc.Format != descDest.Format)
+	const d3dx8surface::Format srcFmt = MapD3DFormat(descSrc.Format);
+	const d3dx8surface::Format dstFmt = MapD3DFormat(descDest.Format);
+	if (srcFmt == d3dx8surface::FMT_UNKNOWN || dstFmt == d3dx8surface::FMT_UNKNOWN)
 	{
-		// Currently we only support scaling between formats of the same type
+		static bool warned = false;
+		if (!warned)
+		{
+			warned = true;
+			fprintf(stderr, "[d3dx8] D3DXLoadSurfaceFromSurface: unsupported format src=%d dst=%d\n",
+				(int)descSrc.Format, (int)descDest.Format);
+		}
 		return D3DERR_INVALIDCALL;
 	}
 
-	D3DLOCKED_RECT srcRect;
-	pSrcSurface->LockRect(&srcRect, NULL, 0);
+	const d3dx8surface::Rect srcRect = MapRect(pSrcRect, descSrc.Width, descSrc.Height);
+	const d3dx8surface::Rect destRect = MapRect(pDestRect, descDest.Width, descDest.Height);
 
-	D3DLOCKED_RECT destRect;
-	pDestSurface->LockRect(&destRect, NULL, 0);
-
-	// Fast path: No scaling needs to be done if the dimensions are the same
-	if (descDest.Width == descSrc.Width && descDest.Height == descSrc.Height)
-	{
-		// Copy the data directly
-		memcpy(destRect.pBits, srcRect.pBits, srcRect.Pitch * descSrc.Height);
-		pDestSurface->UnlockRect();
-		pSrcSurface->UnlockRect();
-		return D3D_OK;
-	}
-
-#if !defined(__APPLE__) && !defined(__MINGW32__)
-	// Pick a compatible format
-	gli::format imageFormat = gli::format::FORMAT_RGBA8_UNORM_PACK8;
-
-	assert(descSrc.Format == D3DFMT_A8R8G8B8 || descSrc.Format == D3DFMT_A1R5G5B5 || descSrc.Format == D3DFMT_X8R8G8B8);
-	if (descSrc.Format == D3DFMT_A8R8G8B8 || descSrc.Format == D3DFMT_X8R8G8B8)
-	{
-		imageFormat = gli::format::FORMAT_RGBA8_UNORM_PACK8;	
-	}
-	else if (descSrc.Format == D3DFMT_A1R5G5B5)
-	{
-		imageFormat = gli::format::FORMAT_A1RGB5_UNORM_PACK16;
-	}
-	else
+	D3DLOCKED_RECT srcLock;
+	D3DLOCKED_RECT destLock;
+	if (FAILED(pSrcSurface->LockRect(&srcLock, NULL, 0)))
 	{
 		return D3DERR_INVALIDCALL;
 	}
-
-	// Create two levels of mips, 0 and 1
-	gli::texture2d texSrc(imageFormat, gli::extent2d(descSrc.Width, descSrc.Height), 2);
-
-	// Copy the data to level 0 only, using level 0's own size (texSrc.size(0)),
-	// not texSrc.size() (both levels combined, ~1.25x level 0 alone). pSrcSurface
-	// is always a single mip level -- D3DXFilterTexture calls this once per
-	// level pair via GetSurfaceLevel(), and each level is its own Surface sized
-	// to just that level (real D3D8 surfaces work the same way). Copying the
-	// combined two-level size here reads ~25% past the end of the source
-	// surface's actual buffer. This was silently harmless against DXVK's D3D8
-	// surfaces (evidently backed by allocations with enough slack to absorb the
-	// over-read) but is a real heap buffer over-read that crashes with a
-	// tightly-sized allocator -- confirmed via a device crash log during
-	// terrain texture mip generation (TerrainTextureClass::update ->
-	// D3DXFilterTexture -> here) on the experimental GLES3 backend, whose
-	// surfaces allocate exactly one level's worth of bytes with no padding.
-	memcpy(texSrc.data(0, 0, 0), srcRect.pBits, texSrc.size(0));
-	// Generate mip 1 from level 0
-	gli::texture2d mipMap = gli::generate_mipmaps(texSrc, gli::filter::FILTER_LINEAR);
-
-	if (mipMap.size(1) != destRect.Pitch * descDest.Height)
+	if (FAILED(pDestSurface->LockRect(&destLock, NULL, 0)))
 	{
-		// The generated dimension would not be the same as the destination
-		// This does not happen in the game, yet let's not allow it
-		pDestSurface->UnlockRect();
 		pSrcSurface->UnlockRect();
 		return D3DERR_INVALIDCALL;
 	}
 
-	// Copy mip level 1 to the destination
-	memcpy(destRect.pBits, mipMap.data(0,0,1), destRect.Pitch * descDest.Height);
+	const bool ok = d3dx8surface::blitSurface(srcFmt, srcLock.pBits, (uint32_t)srcLock.Pitch, srcRect,
+		dstFmt, destLock.pBits, (uint32_t)destLock.Pitch, destRect, false);
 
 	pDestSurface->UnlockRect();
 	pSrcSurface->UnlockRect();
+
+	if (!ok)
+	{
+		static bool warned = false;
+		if (!warned)
+		{
+			warned = true;
+			fprintf(stderr, "[d3dx8] D3DXLoadSurfaceFromSurface: blit failed srcFmt=%d dstFmt=%d src=%ux%u dst=%ux%u\n",
+				(int)descSrc.Format, (int)descDest.Format,
+				(unsigned)descSrc.Width, (unsigned)descSrc.Height,
+				(unsigned)descDest.Width, (unsigned)descDest.Height);
+		}
+		return D3DERR_INVALIDCALL;
+	}
 
 	return D3D_OK;
-#else
-	// GeneralsX @bugfix BenderAI 07/03/2026 macOS: GLI not available due to Apple Clang ambiguity.
-	// Implement manual box filter downsampling for mipmap generation.
-	// This is critical for terrain textures - without mipmaps, terrain renders black.
-	if (descDest.Width == descSrc.Width / 2 && descDest.Height == descSrc.Height / 2)
-	{
-		if (descSrc.Format == D3DFMT_A1R5G5B5)
-		{
-			// Box filter for A1R5G5B5: average 2x2 blocks
-			const uint16_t *src = (const uint16_t *)srcRect.pBits;
-			uint16_t *dst = (uint16_t *)destRect.pBits;
-			uint32_t srcPitch16 = srcRect.Pitch / 2;
-			uint32_t dstPitch16 = destRect.Pitch / 2;
-
-			for (uint32_t y = 0; y < descDest.Height; y++)
-			{
-				for (uint32_t x = 0; x < descDest.Width; x++)
-				{
-					uint32_t sx = x * 2;
-					uint32_t sy = y * 2;
-					uint16_t p00 = src[sy * srcPitch16 + sx];
-					uint16_t p10 = src[sy * srcPitch16 + sx + 1];
-					uint16_t p01 = src[(sy + 1) * srcPitch16 + sx];
-					uint16_t p11 = src[(sy + 1) * srcPitch16 + sx + 1];
-
-					// Extract and average each channel (A1 R5 G5 B5)
-					uint32_t r = (((p00 >> 10) & 0x1F) + ((p10 >> 10) & 0x1F) +
-					              ((p01 >> 10) & 0x1F) + ((p11 >> 10) & 0x1F) + 2) >> 2;
-					uint32_t g = (((p00 >> 5) & 0x1F) + ((p10 >> 5) & 0x1F) +
-					              ((p01 >> 5) & 0x1F) + ((p11 >> 5) & 0x1F) + 2) >> 2;
-					uint32_t b = ((p00 & 0x1F) + (p10 & 0x1F) +
-					              (p01 & 0x1F) + (p11 & 0x1F) + 2) >> 2;
-					// Alpha: majority vote (set if 2+ pixels have alpha set)
-					uint32_t a = ((p00 >> 15) + (p10 >> 15) + (p01 >> 15) + (p11 >> 15)) >= 2 ? 1 : 0;
-
-					dst[y * dstPitch16 + x] = (uint16_t)((a << 15) | (r << 10) | (g << 5) | b);
-				}
-			}
-		}
-		else if (descSrc.Format == D3DFMT_A8R8G8B8 || descSrc.Format == D3DFMT_X8R8G8B8)
-		{
-			// Box filter for A8R8G8B8/X8R8G8B8: average 2x2 blocks
-			const uint32_t *src = (const uint32_t *)srcRect.pBits;
-			uint32_t *dst = (uint32_t *)destRect.pBits;
-			uint32_t srcPitch32 = srcRect.Pitch / 4;
-			uint32_t dstPitch32 = destRect.Pitch / 4;
-
-			for (uint32_t y = 0; y < descDest.Height; y++)
-			{
-				for (uint32_t x = 0; x < descDest.Width; x++)
-				{
-					uint32_t sx = x * 2;
-					uint32_t sy = y * 2;
-					uint32_t p00 = src[sy * srcPitch32 + sx];
-					uint32_t p10 = src[sy * srcPitch32 + sx + 1];
-					uint32_t p01 = src[(sy + 1) * srcPitch32 + sx];
-					uint32_t p11 = src[(sy + 1) * srcPitch32 + sx + 1];
-
-					uint32_t a = (((p00 >> 24) & 0xFF) + ((p10 >> 24) & 0xFF) +
-					              ((p01 >> 24) & 0xFF) + ((p11 >> 24) & 0xFF) + 2) >> 2;
-					uint32_t r = (((p00 >> 16) & 0xFF) + ((p10 >> 16) & 0xFF) +
-					              ((p01 >> 16) & 0xFF) + ((p11 >> 16) & 0xFF) + 2) >> 2;
-					uint32_t g = (((p00 >> 8) & 0xFF) + ((p10 >> 8) & 0xFF) +
-					              ((p01 >> 8) & 0xFF) + ((p11 >> 8) & 0xFF) + 2) >> 2;
-					uint32_t b = ((p00 & 0xFF) + (p10 & 0xFF) +
-					              (p01 & 0xFF) + (p11 & 0xFF) + 2) >> 2;
-
-					dst[y * dstPitch32 + x] = (a << 24) | (r << 16) | (g << 8) | b;
-				}
-			}
-		}
-		else
-		{
-			pDestSurface->UnlockRect();
-			pSrcSurface->UnlockRect();
-			return D3DERR_INVALIDCALL;
-		}
-
-		pDestSurface->UnlockRect();
-		pSrcSurface->UnlockRect();
-		return D3D_OK;
-	}
-
-	// Non-power-of-two scaling not supported
-	pDestSurface->UnlockRect();
-	pSrcSurface->UnlockRect();
-	return D3DERR_INVALIDCALL;
-#endif
 }
 
 HRESULT WINAPI

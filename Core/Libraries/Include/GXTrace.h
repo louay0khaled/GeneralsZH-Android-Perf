@@ -157,6 +157,33 @@ namespace GXTrace
 		return enabled;
 	}
 
+	// GeneralsZH-Android-Perf v0.2.1: kill switch for the particle texture
+	// atlas (W3DParticleSys). The atlas is ON by default; GX_NOATLAS set to
+	// anything but empty/"0", or a "gx_noatlas.txt" file in the game data
+	// folder, disables it so particles render from their source textures
+	// (the pre-atlas path) for an A/B run.
+	inline bool computeAtlasDisabled()
+	{
+		const char *env = getenv("GX_NOATLAS");
+		if (env != nullptr && env[0] != '\0' && env[0] != '0') {
+			return true;
+		}
+
+		FILE *marker = fopen("gx_noatlas.txt", "r");
+		if (marker != nullptr) {
+			fclose(marker);
+			return true;
+		}
+
+		return false;
+	}
+
+	inline bool isAtlasEnabled()
+	{
+		static const bool enabled = !computeAtlasDisabled();
+		return enabled;
+	}
+
 	// GeneralsX @feature Android port 09/09/2026 A third, separate opt-in, for the
 	// [GX-AUDIO] instrumentation. Chasing the silent intro movies and the fragmenting
 	// loading music took several device sessions, and every one of them needed a log

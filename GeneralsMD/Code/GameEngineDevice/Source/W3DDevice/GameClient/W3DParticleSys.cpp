@@ -37,6 +37,7 @@
 #include "W3DDevice/GameClient/W3DTerrainParticles.h"
 #include "WW3D2/camera.h"
 #include "WW3D2/textureatlas.h"
+#include "GXTrace.h"
 
 
 //------------------------------------------------------------------------------ Performance Timers
@@ -117,6 +118,12 @@ W3DParticleSystemManager::W3DParticleSystemManager()
 	m_streakLine = NEW StreakLineClass();
 	m_terrainParticles = NEW W3DTerrainParticles();
 	m_textureAtlas = NEW TextureAtlasClass();
+
+	// GeneralsZH-Android-Perf v0.2.1: gx_noatlas.txt kill switch (see GXTrace.h).
+	if (!GXTrace::isAtlasEnabled())
+	{
+		m_textureAtlas->Set_Disabled(true);
+	}
 
 	m_posBuffer = NEW_REF( ShareBufferClass<Vector3>, (MAX_POINTS_PER_GROUP, "W3DParticleSystemManager::m_posBuffer") );
 	m_RGBABuffer = NEW_REF( ShareBufferClass<Vector4>, (MAX_POINTS_PER_GROUP, "W3DParticleSystemManager::m_RGBABuffer") );

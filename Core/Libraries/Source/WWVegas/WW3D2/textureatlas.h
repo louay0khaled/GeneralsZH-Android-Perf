@@ -76,6 +76,11 @@ public:
 	TextureLocation Find_Or_Insert(TextureClass& source, bool premultiplyAlpha);
 	void Reset();    // Release all pages.
 
+	// GeneralsZH-Android-Perf v0.2.1: external kill switch (gx_noatlas.txt,
+	// see GXTrace.h). A disabled atlas makes Find_Or_Insert return invalid
+	// locations, so callers fall back to source textures.
+	void Set_Disabled(bool disabled) { AtlasDisabled = disabled; }
+
 	static int Wrap_Or_Clamp(int coordinate, int size, bool wrap);
 	static void Fill_Padding(unsigned char* cell, int pitch, int width, int height, int padding, bool wrapU, bool wrapV);
 

@@ -1130,6 +1130,32 @@ void RTS3DScene::updatePlayerColorPasses()
 void RTS3DScene::Render(RenderInfoClass & rinfo)
 {
 	//USE_PERF_TIMER(NonTerrainRender)
+	// GeneralsZH-Android-Perf v0.2.1: fog diagnostic. The v0.2 device test
+	// reported no visible fog while the fog chain reads intact in code; log
+	// the scene fog state whenever it changes (perf opt-in only) so the next
+	// device log settles it with evidence.
+	if (GXTrace::isPerfEnabled())
+	{
+		static bool fogLogged = false;
+		static bool lastEnabled = false;
+		static float lastStart = 0.0f;
+		static float lastEnd = 0.0f;
+		static Vector3 lastColor(0.0f, 0.0f, 0.0f);
+		if (!fogLogged || lastEnabled != FogEnabled || lastStart != FogStart || lastEnd != FogEnd ||
+			lastColor.X != FogColor.X || lastColor.Y != FogColor.Y || lastColor.Z != FogColor.Z)
+		{
+			fogLogged = true;
+			lastEnabled = FogEnabled;
+			lastStart = FogStart;
+			lastEnd = FogEnd;
+			lastColor = FogColor;
+			const DX8Caps *caps = DX8Wrapper::Get_Current_Caps();
+			fprintf(stderr, "[GX-FOG] enabled=%d color=(%.3f,%.3f,%.3f) start=%.1f end=%.1f capsAllowed=%d\n",
+				FogEnabled ? 1 : 0, FogColor.X, FogColor.Y, FogColor.Z, FogStart, FogEnd,
+				(caps != nullptr && caps->Is_Fog_Allowed()) ? 1 : 0);
+		}
+	}
+
 	Renderer::Set_Fog(FogEnabled, FogColor, FogStart, FogEnd);
 
 	//Override the behind building selection if it's not available on current hardware (needs stencil).
