@@ -20,6 +20,9 @@
 
 #include "Common/ReplaySimulation.h"
 
+// GeneralsX @bugfix Muse 06/12/2026 Include CRCDebug.h: this TU uses REPLAY_CRC_INTERVAL, declared there (upstream includes it; Android CI: use of undeclared identifier 'REPLAY_CRC_INTERVAL').
+#include "Common/CRCDebug.h"
+
 #include "Common/GameEngine.h"
 #include "Common/LocalFileSystem.h"
 #include "Common/Recorder.h"

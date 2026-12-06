@@ -16,6 +16,7 @@
 
 #include "always.h"
 
+#include <cstdint>
 #include <functional>
 #include <vector>
 
@@ -37,6 +38,11 @@ public:
     ~FFmpegFile();
 
     bool open(File *file);
+
+    // GeneralsX @bugfix Muse 06/12/2026 Port the Core FFmpegFile API: the Core FFmpegFile.cpp is compiled into this target against this header (Android CI: unknown type name 'OpenMode').
+    enum OpenMode { AllStreams, LoopingAudio };
+    Bool open(File *file, OpenMode mode = AllStreams);
+    Bool rewind();
     void close();
     void setFrameCallback(FFmpegFrameCallback callback) { m_frameCallback = callback; }
     void setUserData(void *user_data) { m_userData = user_data; }
@@ -52,6 +58,7 @@ public:
     int getSizeForSamples(int numSamples) const;
     int getNumChannels() const;
     int getSampleRate() const;
+    int getAudioSampleFormat() const;
     int getBytesPerSample() const;
 
     // Video specific
@@ -73,6 +80,7 @@ private:
     };
 
     static int readPacket(void *opaque, uint8_t *buf, int buf_size);
+    static int64_t seekPacket(void *opaque, int64_t offset, int whence);
     const FFmpegStream *findMatch(int type) const;
 
     bool m_atEof = false; ///< GeneralsX: true after av_read_frame hit AVERROR_EOF
@@ -81,6 +89,7 @@ private:
     AVIOContext *m_avioCtx = nullptr;
     AVPacket *m_packet = nullptr;
     std::vector<FFmpegStream> m_streams;
+    int m_loopingAudioIndex = -1;
     File *m_file = nullptr;
     void *m_userData = nullptr;
 };

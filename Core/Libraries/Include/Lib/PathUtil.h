@@ -89,3 +89,24 @@ inline void normalizePathSeparators(char* output, const char* path)
 	}
 	*output = 0;
 }
+
+// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (PathUtil.h): getFileName/getLastPathSeparator were missing, breaking FileTransfer.cpp (Android CI: use of undeclared identifier 'getFileName').
+
+// Returns a pointer to the last path separator of the given path.
+template <typename T> T* getLastPathSeparator(T* path)
+{
+	T* last = nullptr;
+	for (; *path; ++path)
+	{
+		if (isPathSeparator(*path))
+			last = path;
+	}
+	return last;
+}
+
+// Returns the file name after the last path separator or the whole path as is if none was found.
+template <typename T> T* getFileName(T* path)
+{
+	T* lastSeparator = getLastPathSeparator(path);
+	return lastSeparator ? lastSeparator + 1 : path;
+}

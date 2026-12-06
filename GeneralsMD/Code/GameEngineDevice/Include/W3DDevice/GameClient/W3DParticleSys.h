@@ -28,6 +28,9 @@
 #pragma once
 
 #include "GameClient/ParticleSys.h"
+
+// GeneralsX @bugfix Muse 06/12/2026 Include ref_ptr.h: this header uses RefCountPtr in its own declarations (Android CI: no template named 'RefCountPtr').
+#include "WWLib/ref_ptr.h"
 #include "WW3D2/pointgr.h"
 #include "WW3D2/streak.h"
 #include "WW3D2/rinfo.h"

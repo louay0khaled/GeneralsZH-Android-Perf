@@ -19,6 +19,9 @@
 #pragma once
 
 #include "refcount.h"
+
+// GeneralsX @bugfix Muse 06/12/2026 Include Lib/PathUtil.h (upstream WWCommon.h does): it provides getFileName, used by FileTransfer.cpp and other GameEngine TUs (Android CI: use of undeclared identifier 'getFileName').
+#include <Lib/PathUtil.h>
 #include "STLUtils.h"
 #include "stringex.h"
 #include <Utility/stdio_adapter.h>

@@ -268,6 +268,9 @@ public:
 	virtual void xfer( Xfer *xfer ) override;
 	virtual void loadPostProcess() override;
 
+	// GeneralsX @bugfix Muse 06/12/2026 Declare validate(): it is defined in ParticleSys.cpp and called by loadPostProcess (Android CI: use of undeclared identifier 'validate').
+	void validate();
+
 	Bool m_isOneShot;														///< if true, destroy system after one burst has occurred
 
 	enum ParticleShaderType
