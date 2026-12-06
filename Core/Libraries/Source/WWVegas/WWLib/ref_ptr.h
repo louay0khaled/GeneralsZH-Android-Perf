@@ -329,6 +329,20 @@ class RefCountPtr
 			return *this;
 		}
 
+		// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ref_ptr.h): Assign_No_Add_Ref was missing here, breaking TUs that assign NEW_REF/Get results (Android CI: no member named 'Assign_No_Add_Ref' in textureatlas.cpp).
+		// Assigns a pointer T and does not increment the reference counter of the passed object.
+		// Is generally used for objects returned by operator new and "Get" functions.
+		void Assign_No_Add_Ref(T *t)
+		{
+			WWASSERT(t == nullptr || t->Num_Refs() >= 1);
+
+			if (Referent) {
+				Referent->Release_Ref();
+			}
+
+			Referent = t;
+		}
+
 		~RefCountPtr()
 		{
 			if (Referent) {

@@ -127,7 +127,7 @@ TextureAtlasClass::TextureLocation TextureAtlasClass::Pack_Texture(const Texture
 	// Check size constraints.
 	const bool powerOfTwo = WWMath::Is_Power_Of_2(width) && WWMath::Is_Power_Of_2(height);
 	const bool largeEnough = width >= TextureAtlas::PADDING && height >= TextureAtlas::PADDING;
-	const bool fitsOnPage = cellWidth <= TextureAtlas::PAGE_SIZE && cellHeight <= TextureAtlas::PAGE_SIZE;
+	const bool fitsOnPage = cellWidth <= TextureAtlas::ATLAS_PAGE_SIZE && cellHeight <= TextureAtlas::ATLAS_PAGE_SIZE;
 	if (!powerOfTwo || !largeEnough || !fitsOnPage)
 	{
 		return TextureLocation::Create_Invalid();
@@ -144,7 +144,7 @@ TextureAtlasClass::TextureLocation TextureAtlasClass::Pack_Texture(const Texture
 	}
 
 	TextureLocation location;
-	constexpr const float scale = 1.0f / TextureAtlas::PAGE_SIZE;
+	constexpr const float scale = 1.0f / TextureAtlas::ATLAS_PAGE_SIZE;
 	location.page = Pages[pageIndex].texture.Peek();
 	location.uvRect = RectClass((x + TextureAtlas::PADDING) * scale,
 	                             (y + TextureAtlas::PADDING) * scale,
@@ -161,7 +161,7 @@ bool TextureAtlasClass::Allocate_Cell(const int width, const int height, int& pa
 		for (int r = 0; r < Pages[p].rows.size(); ++r)
 		{
 			Row& row = Pages[p].rows[r];
-			if (row.height == height && row.usedWidth + width <= TextureAtlas::PAGE_SIZE)
+			if (row.height == height && row.usedWidth + width <= TextureAtlas::ATLAS_PAGE_SIZE)
 			{
 				pageIndex = p;
 				x = row.usedWidth;
@@ -176,7 +176,7 @@ bool TextureAtlasClass::Allocate_Cell(const int width, const int height, int& pa
 	int newRowPage;
 	for (newRowPage = 0; newRowPage < Pages.size(); ++newRowPage)
 	{
-		if (Pages[newRowPage].usedHeight + height <= TextureAtlas::PAGE_SIZE)
+		if (Pages[newRowPage].usedHeight + height <= TextureAtlas::ATLAS_PAGE_SIZE)
 		{
 			break;
 		}
@@ -211,7 +211,7 @@ bool TextureAtlasClass::Create_Page()
 	}
 
 	Page page;
-	page.texture.Assign_No_Add_Ref(NEW_REF(TextureClass, (TextureAtlas::PAGE_SIZE, TextureAtlas::PAGE_SIZE, WW3D_FORMAT_A8R8G8B8, (MipCountType)TextureAtlas::MIP_LEVEL_COUNT)));
+	page.texture.Assign_No_Add_Ref(NEW_REF(TextureClass, (TextureAtlas::ATLAS_PAGE_SIZE, TextureAtlas::ATLAS_PAGE_SIZE, WW3D_FORMAT_A8R8G8B8, (MipCountType)TextureAtlas::MIP_LEVEL_COUNT)));
 	page.usedHeight = 0;
 
 	// The device may give a different format, size or mip count than asked for. In that case a page cannot be created.
@@ -224,7 +224,7 @@ bool TextureAtlasClass::Create_Page()
 
 	SurfaceClass::SurfaceDescription desc;
 	page.texture->Get_Level_Description(desc, 0);
-	if (desc.Format != WW3D_FORMAT_A8R8G8B8 || desc.Width != TextureAtlas::PAGE_SIZE || desc.Height != TextureAtlas::PAGE_SIZE)
+	if (desc.Format != WW3D_FORMAT_A8R8G8B8 || desc.Width != TextureAtlas::ATLAS_PAGE_SIZE || desc.Height != TextureAtlas::ATLAS_PAGE_SIZE)
 	{
 		DEBUG_CRASH(("TextureAtlas: page has wrong format or size. Atlas disabled."));
 		AtlasDisabled = true;
