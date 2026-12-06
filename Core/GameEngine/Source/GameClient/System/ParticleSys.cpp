@@ -1080,6 +1080,30 @@ void ParticleSystemInfo::loadPostProcess()
 }
 
 // ------------------------------------------------------------------------------------------------
+// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ParticleSys.cpp): validateAlphaKeyframes was missing, breaking ParticleSystemInfo::validate() (Android CI: use of undeclared identifier 'validateAlphaKeyframes').
+template <typename KeyframeType>
+static void validateAlphaKeyframes(KeyframeType *keys, Int keysSize)
+{
+	for (Int i = 1; i < keysSize; ++i)
+	{
+		UnsignedInt &prevFrame = keys[i - 1].frame;
+		UnsignedInt &currFrame = keys[i].frame;
+
+		// The key frames behind the first one end the sequence with frame zero.
+		if (currFrame == 0)
+			break;
+
+		if (currFrame <= prevFrame)
+		{
+			DEBUG_LOG(("validateAlphaKeyframes - Alpha%d is on frame %u and does not follow frame %u. It is moved to frame %u",
+				i + 1, currFrame, prevFrame, prevFrame + 1));
+
+			currFrame = prevFrame + 1;
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
 void ParticleSystemInfo::validate()
 {
 	// TheSuperHackers @info Initialize all volume particles that lack ini configuration to the optimum depth of 6

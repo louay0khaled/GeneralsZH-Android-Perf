@@ -22,6 +22,9 @@
 #include <ctype.h>
 #include <cwctype>
 
+// GeneralsX @bugfix Muse 06/12/2026 unichar is wchar_t (upstream Dependencies/Precompiled/Precompiled/unichar.h); Android TUs include this header without the PCH that defines it upstream (Android CI: unknown type name 'unichar').
+typedef wchar_t unichar;
+
 
 // Declaration
 

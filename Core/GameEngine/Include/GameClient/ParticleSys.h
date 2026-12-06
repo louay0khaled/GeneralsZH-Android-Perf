@@ -61,6 +61,9 @@ enum ParticleSystemID CPP_11(: Int)
 #define DEFAULT_VOLUME_PARTICLE_DEPTH ( 0 )//The Default is not to do the volume thing!
 #define OPTIMUM_VOLUME_PARTICLE_DEPTH ( 6 )
 
+// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ParticleSys.h): INVALID_VOLUME_PARTICLE_DEPTH only exists upstream as a constexpr, and the cherry-picked ParticleSystemInfo::validate() compares against it (Android CI: use of undeclared identifier). The other depths stay as the existing macros here.
+constexpr const UnsignedInt INVALID_VOLUME_PARTICLE_DEPTH = 0; //The volume depth is not initialized
+
 // TheSuperHackers @info The X and Y angles are not necessary for particles because there are only 2 placement modes:
 // Billboard (always facing camera) and Ground Aligned, which overwrite any rotations on the X and Y axis by design.
 // Therefore particles can only be rotated on the Z axis. Zero Hour never had X and Y angles, but Generals did.
@@ -632,6 +635,9 @@ public:
 	Bool isUsingVolumeParticles() const { return m_particleType == VOLUME_PARTICLE; }
 	UnsignedInt getVolumeParticleDepth() const { return m_volumeParticleDepth; }
 
+	// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ParticleSys.h): getParticleAlignment/isFieldParticle were missing on ParticleSystem (inherited m_particleAlignment from ParticleSystemInfo, but not the accessors), breaking W3DParticleSys.cpp and ParticleSys.cpp (Android CI: no member named 'getParticleAlignment'/'isFieldParticle' in 'ParticleSystem').
+	ParticleAlignmentType getParticleAlignment() const { return m_particleAlignment; }
+	Bool isFieldParticle() const { return m_particleAlignment != PARTICLE_ALIGNMENT_BILLBOARD; }
 
 	ParticleShaderType getShaderType() const { return m_shaderType; }
 

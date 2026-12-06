@@ -275,6 +275,8 @@ static WWINLINE bool			Is_Valid_Double(double x);
 static WWINLINE float Normalize_Angle(float angle); // Normalizes the angle to the range -PI..PI
 
 // GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (wwmath.h): Div_Safe was missing, breaking AI.cpp/AIInfluenceMap.cpp (Android CI: no member named 'Div_Safe' in 'WWMath').
+// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (wwmath.h): Sqrtf was missing, breaking AIPlayer.cpp (Android CI: no member named 'Sqrtf' in 'WWMath').
+static WWINLINE float	Sqrtf(float x);
 static WWINLINE float	Div_Safe(float dividend, float divisor, float epsilon = WWMATH_EPSILON);
 static WWINLINE double	Div_Safe(double dividend, double divisor, double epsilon = WWMATH_EPSILON);
 
@@ -875,4 +877,10 @@ WWINLINE double WWMath::Div_Safe(double dividend, double divisor, double epsilon
 #else
 	return dividend / divisor;
 #endif
+}
+
+// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (wwmath.h): Sqrtf was missing. Upstream routes to gm_sqrtf under USE_DETERMINISTIC_MATH, but this tree has no gm_ functions; bionic sqrtf is IEEE correctly-rounded, so results agree across ARM64 devices (PC cross-play is off).
+WWINLINE float WWMath::Sqrtf(float x)
+{
+	return sqrtf(x);
 }

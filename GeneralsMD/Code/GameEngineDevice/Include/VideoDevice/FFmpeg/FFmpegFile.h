@@ -37,8 +37,6 @@ public:
     FFmpegFile(File *file);
     ~FFmpegFile();
 
-    bool open(File *file);
-
     // GeneralsX @bugfix Muse 06/12/2026 Port the Core FFmpegFile API: the Core FFmpegFile.cpp is compiled into this target against this header (Android CI: unknown type name 'OpenMode').
     enum OpenMode { AllStreams, LoopingAudio };
     Bool open(File *file, OpenMode mode = AllStreams);

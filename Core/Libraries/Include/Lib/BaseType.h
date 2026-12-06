@@ -600,6 +600,16 @@ struct IRegion2D
 	Int height() const { return hi.y - lo.y; }
 	Bool isInRegion( Int x, Int y ) const { return (lo.x < x) && (x < hi.x) && (lo.y < y) && (y < hi.y); }
 
+	// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (IRegion2D.h): intersectWith was missing, breaking W3DTerrainParticles.cpp (Android CI: no member named 'intersectWith' in 'IRegion2D'). Our ICoord2D has no updateMin/updateMax, so plain comparisons like uniteWith above.
+	// Keep only the overlapping portion of both regions.
+	void intersectWith( const IRegion2D &other )
+	{
+		if (other.lo.x > lo.x) lo.x = other.lo.x;
+		if (other.lo.y > lo.y) lo.y = other.lo.y;
+		if (other.hi.x < hi.x) hi.x = other.hi.x;
+		if (other.hi.y < hi.y) hi.y = other.hi.y;
+	}
+
 	// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (IRegion2D.h): uniteWith was missing here as well.
 	// Expand to include the other region.
 	void uniteWith( const IRegion2D &other )
@@ -624,6 +634,13 @@ struct IRegion2D
 struct Coord3D
 {
 	Real x, y, z;
+
+	// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (Coord3D.h): asCoord2D was missing, breaking AIPlayer.cpp (Android CI: no member named 'asCoord2D' in 'Coord3D').
+	Coord2D asCoord2D() const
+	{
+		const Coord2D xy = { x, y };
+		return xy;
+	}
 
 	Real length() const { return (Real)Sqrt( x*x + y*y + z*z ); }
 	Real lengthSqr() const { return ( x*x + y*y + z*z ); }

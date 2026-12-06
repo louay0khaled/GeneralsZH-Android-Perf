@@ -28,6 +28,8 @@
 #include "WWLib/sharebuf.h"
 #include "WWMath/vector3.h"
 #include "WWMath/vector4.h"
+// GeneralsX @bugfix Muse 06/12/2026 Include ref_ptr.h like the sibling W3DParticleSys.h: this header uses RefCountPtr (Android CI: no template named 'RefCountPtr' in W3DTerrainParticles.h).
+#include "WWLib/ref_ptr.h"
 
 namespace TerrainParticles
 {
