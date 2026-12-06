@@ -584,21 +584,26 @@ jobs:
       # kick in on their own. First pass scoped cleanup only to same-branch
       # artifacts and left main/other branches' old builds untouched, which
       # turned out to be most of the remaining quota (main alone had ~30
-      # same-day runs with live artifacts). Sweep the WHOLE repository now:
-      # for every branch this workflow has ever run on, keep only its most
-      # recent run's artifacts and delete every other run's, regardless of
-      # which branch triggered the current run. gh/GITHUB_TOKEN are
-      # preinstalled/preauthenticated on every GitHub-hosted runner;
-      # `actions: write` above is what authorizes the delete call itself.
-      # Best-effort throughout: a delete failing (already expired, already
-      # deleted by a concurrent run) must not fail the build.
-      # The current run's own artifacts are always excluded from deletion:
-      # the per-branch "latest run" is computed across ALL workflows, so a
-      # parallel workflow run on the same branch (GeneralsX CI starts with
-      # every PR push and gets the next run id) would otherwise make this
-      # run's just-uploaded APK look superseded and delete it in the same
-      # job that produced it (Build Android #15: APK uploaded, then deleted
-      # because GeneralsX CI run 47694499939 was "latest for that branch").
+      # same-day runs with live artifacts). Sweep this workflow's artifacts
+      # repository-wide: for every branch this workflow has ever run on,
+      # keep only its most recent run's artifacts and delete every other
+      # run's, regardless of which branch triggered the current run.
+      # gh/GITHUB_TOKEN are preinstalled/preauthenticated on every
+      # GitHub-hosted runner; `actions: write` above is what authorizes
+      # the delete call itself. Best-effort throughout: a delete failing
+      # (already expired, already deleted by a concurrent run) must not
+      # fail the build.
+      # The sweep is scoped to THIS workflow's runs only, and the current
+      # run's own artifacts are always excluded. Computing the per-branch
+      # "latest run" across all workflows let a parallel workflow run on
+      # the same branch (GeneralsX CI starts with every PR push and gets
+      # the next run id) make a just-uploaded APK look superseded:
+      # Build Android #15's APK was deleted by its own job, and #17's APK
+      # (protected by the current-run exclusion) was then deleted by a
+      # stale run #16 still executing the old cross-workflow script.
+      # Scoping to this workflow's runs means the newest Build Android
+      # run's artifacts are always the ones kept, whichever run's cleanup
+      # executes last, and other workflows' artifacts are never touched.
       - name: Delete superseded artifacts across all branches
         if: always()
         env:
@@ -606,9 +611,17 @@ jobs:
         run: |
           set -euo pipefail
           declare -A latest_run
+          declare -A own_run
+
+          while read -r run_id; do
+            [ -z "${run_id}" ] && continue
+            own_run["${run_id}"]=1
+          done < <(gh api "repos/${{ github.repository }}/actions/workflows/build-android.yml/runs" --paginate \
+            --jq '.workflow_runs[].id')
 
           while IFS=$'\t' read -r branch run_id; do
             [ -z "${branch}" ] && continue
+            [ -z "${own_run[$run_id]:-}" ] && continue
             if [ -z "${latest_run[$branch]:-}" ] || [ "${run_id}" -gt "${latest_run[$branch]}" ]; then
               latest_run[$branch]="${run_id}"
             fi
@@ -619,6 +632,7 @@ jobs:
             --jq '.artifacts[] | [(.workflow_run.head_branch // ""), .workflow_run.id, .id] | @tsv' \
           | while IFS=$'\t' read -r branch run_id artifact_id; do
               [ -z "${branch}" ] && continue
+              [ -z "${own_run[$run_id]:-}" ] && continue
               if [ "${run_id}" != "${latest_run[$branch]:-}" ] && [ "${run_id}" != "${{ github.run_id }}" ]; then
                 echo "Deleting old artifact ${artifact_id} (branch ${branch}, run ${run_id}, latest for that branch is ${latest_run[$branch]})"
                 gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/${artifact_id}" || true
