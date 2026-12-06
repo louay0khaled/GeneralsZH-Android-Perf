@@ -136,49 +136,59 @@ WW3DFormat Renderer::Get_Back_Buffer_Format()
     return DX8Wrapper::getBackBufferFormat();
 }
 
+// GeneralsX @bugfix fbraz 04/12/2026 Guard null DX8Caps in headless replay mode before DX8 device initialization.
 bool Renderer::Supports_Texture_Format(WW3DFormat format)
 {
-    return DX8Wrapper::Get_Current_Caps()->Support_Texture_Format(format);
+    const DX8Caps* caps = DX8Wrapper::Get_Current_Caps();
+    return caps ? caps->Support_Texture_Format(format) : false;
 }
 
 bool Renderer::Supports_DXTC()
 {
-    return DX8Wrapper::Get_Current_Caps()->Support_DXTC();
+    const DX8Caps* caps = DX8Wrapper::Get_Current_Caps();
+    return caps ? caps->Support_DXTC() : false;
 }
 
 bool Renderer::Supports_Dot3()
 {
-    return DX8Wrapper::Get_Current_Caps()->Support_Dot3();
+    const DX8Caps* caps = DX8Wrapper::Get_Current_Caps();
+    return caps ? caps->Support_Dot3() : false;
 }
 
 bool Renderer::Supports_Point_Sprites()
 {
-    return DX8Wrapper::Get_Current_Caps()->Support_PointSprites();
+    const DX8Caps* caps = DX8Wrapper::Get_Current_Caps();
+    return caps ? caps->Support_PointSprites() : false;
 }
 
 bool Renderer::Supports_NPatches()
 {
-    return DX8Wrapper::Get_Current_Caps()->Support_NPatches();
+    const DX8Caps* caps = DX8Wrapper::Get_Current_Caps();
+    return caps ? caps->Support_NPatches() : false;
 }
 
 bool Renderer::Supports_Bump_Envmap()
 {
-    return DX8Wrapper::Get_Current_Caps()->Support_Bump_Envmap();
+    const DX8Caps* caps = DX8Wrapper::Get_Current_Caps();
+    return caps ? caps->Support_Bump_Envmap() : false;
 }
 
 bool Renderer::Supports_Bump_Envmap_Luminance()
 {
-    return DX8Wrapper::Get_Current_Caps()->Support_Bump_Envmap_Luminance();
+    const DX8Caps* caps = DX8Wrapper::Get_Current_Caps();
+    return caps ? caps->Support_Bump_Envmap_Luminance() : false;
 }
 
 bool Renderer::Supports_ZBias()
 {
-    return DX8Wrapper::Get_Current_Caps()->Support_ZBias();
+    const DX8Caps* caps = DX8Wrapper::Get_Current_Caps();
+    return caps ? caps->Support_ZBias() : false;
 }
 
 int Renderer::Get_Max_Textures_Per_Pass()
 {
-    return DX8Wrapper::Get_Current_Caps()->Get_Max_Textures_Per_Pass();
+    const DX8Caps* caps = DX8Wrapper::Get_Current_Caps();
+    return caps ? caps->Get_Max_Textures_Per_Pass() : 1;
 }
 
 void Renderer::Set_Gamma(float gamma, float bright, float contrast, bool calibrate, bool uselimit)

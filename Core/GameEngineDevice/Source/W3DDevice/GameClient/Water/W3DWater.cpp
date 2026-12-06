@@ -1454,6 +1454,11 @@ void WaterRenderObjClass::renderMirror(CameraClass *cam)
 		return;
 	}
 #endif
+	// GeneralsX @bugfix fbraz3 14/10/2026 Guard reflection pass when the reflection target is unavailable
+	// (adapted: this tree has no m_pReflectionZTexture / m_reflectionTextureValid plumbing).
+	if (!m_pReflectionTexture) {
+		return;
+	}
 	Matrix3D	OldCameraMatrix=cam->Get_Transform();
 	Matrix4x4	FullMatrix4(cam->Get_Transform());	//copy 3x4 matrix into a 4x4
 	Vector3		WaterNormal(0,0,1);	//normal of plane used for reflection
