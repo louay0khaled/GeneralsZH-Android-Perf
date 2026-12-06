@@ -28,6 +28,10 @@
 // Forward declarations keep this header includable without pulling in the full
 // WW3D2 header graph. All W3D classes below are passed by pointer or reference.
 
+// GeneralsX @bugfix Muse 06/12/2026 Forward-declare the dynamic buffer access classes so this header compiles standalone (Android CI: unknown type name in camera.cpp).
+class DynamicIBAccessClass;
+class DynamicVBAccessClass;
+class IndexBufferClass;
 class LightClass;
 class LightEnvironmentClass;
 class Matrix3D;
