@@ -552,20 +552,27 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 	}
 	else
 	{
+		// GeneralsZH-Android-Perf v0.2: [GX-CULL] census for this pass (folded
+		// into the once-a-second line at the end of the loop below).
+		int gxCullTested = 0, gxCullCulled = 0, gxCullShroud = 0, gxCullSubmitted = 0;
 
 		// Loop over all top-level RenderObjects in this scene. If the bounding sphere is not in front
 		// of all the frustum planes, it is invisible.
 		for (it.First(); !it.Is_Done(); it.Next()) {
 
 			robj = it.Peek_Obj();
+			++gxCullTested;
 
 			if (robj->Is_Force_Visible()) {
 				robj->Set_Visible(true);
+				++gxCullSubmitted;
 			} else if (robj->Is_Hidden()) {
 				robj->Set_Visible(false);
 			} else {
 
 				bool isVisible=!camera->Cull_Sphere(robj->Get_Bounding_Sphere());
+				if (!isVisible)
+					++gxCullCulled;
 
 				if (isVisible)
 				{
@@ -576,6 +583,7 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 						if (draw->isDrawableEffectivelyHidden() || draw->getFullyObscuredByShroud())
 						{
 							isVisible = FALSE;
+							++gxCullShroud;
 						  robj->Set_Visible(isVisible);
             }
 						//assume normal rendering.
@@ -622,6 +630,8 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 					}
 				}
 
+				if (isVisible)
+					++gxCullSubmitted;
 				robj->Set_Visible(isVisible);
 			}
 
@@ -632,6 +642,33 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 			//	if (robj->Is_Really_Visible()) {
 			//			robj->Prepare_LOD(*camera);
 			//		}
+		}
+
+		// GeneralsZH-Android-Perf v0.2: [GX-CULL] -- how much of the scene the
+		// frustum/shroud tests actually remove before drawing. Main pass only
+		// (the mirror pass above re-tests the same objects). Four integer
+		// increments per object; the line is emitted once a second, as per-frame
+		// averages, and only when gx_perf.txt is present, so the cost is zero
+		// otherwise. If culled/tested is small (<10%), the win is NOT in culling
+		// but in batching the visible set -- that measurement decides the v0.3
+		// culling work, not a guess.
+		{
+			static std::chrono::steady_clock::time_point s_cullWindowStart = std::chrono::steady_clock::now();
+			static int s_cullTested = 0, s_cullCulled = 0, s_cullShroud = 0, s_cullSubmitted = 0, s_cullFrames = 0;
+			s_cullTested += gxCullTested;
+			s_cullCulled += gxCullCulled;
+			s_cullShroud += gxCullShroud;
+			s_cullSubmitted += gxCullSubmitted;
+			++s_cullFrames;
+			const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+			if (std::chrono::duration<double>(now - s_cullWindowStart).count() >= 1.0 && s_cullFrames > 0)
+			{
+				GX_PERF_TRACE("[GX-CULL] frames=%d tested=%d culled=%d shroud=%d submitted=%d\n",
+					s_cullFrames, s_cullTested / s_cullFrames, s_cullCulled / s_cullFrames,
+					s_cullShroud / s_cullFrames, s_cullSubmitted / s_cullFrames);
+				s_cullWindowStart = now;
+				s_cullTested = s_cullCulled = s_cullShroud = s_cullSubmitted = s_cullFrames = 0;
+			}
 		}
 	}
 
@@ -1471,8 +1508,21 @@ void renderStenciledPlayerColor( UnsignedInt color, UnsignedInt stencilRef, Bool
 }
 
 #define MAX_VISIBLE_OCCLUDED_PLAYER_OBJECTS	512 //maximum number of occluded objects permitted per player
+#if defined(__ANDROID__)
+// GeneralsZH-Android-Perf v0.2 - draw-category hook (Step 0 of the draw-call
+// work: split the "other" bucket). Forward-declared rather than including
+// d3d8gles.h: that header is not on the gameenginedevice target's include path,
+// and everything links into the same libmain.so. Values must match the enum in
+// Core/Libraries/Source/d3d8gles/include/d3d8gles.h.
+extern "C" int d3d8gles_SetDrawCategory(int category);
+#define D3D8GLES_DRAWCAT_STENCIL 10
+#endif
 void RTS3DScene::flushOccludedObjectsIntoStencil(RenderInfoClass & rinfo)
 {
+#if defined(__ANDROID__)
+	const int gxPrevCat = d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_STENCIL);
+	struct GxCatRestore { int prev; ~GxCatRestore() { d3d8gles_SetDrawCategory(prev); } } gxCatRestore{gxPrevCat};
+#endif
 	RenderObjClass *robj;
 	Drawable *draw;
 	RenderObjClass *playerObjects[MAX_PLAYER_COUNT][MAX_VISIBLE_OCCLUDED_PLAYER_OBJECTS];

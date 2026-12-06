@@ -119,8 +119,21 @@ BaseHeightMapRenderObjClass *TheTerrainRenderObject=nullptr;
 
 /** Entry point so that trees can be drawn at the appropriate point in the rendering pipe for
     transparent objects. */
+#if defined(__ANDROID__)
+// GeneralsZH-Android-Perf v0.2 - draw-category hook (Step 0 of the draw-call
+// work: split the "other" bucket). Forward-declared rather than including
+// d3d8gles.h: that header is not on the gameenginedevice target's include path,
+// and everything links into the same libmain.so. Values must match the enum in
+// Core/Libraries/Source/d3d8gles/include/d3d8gles.h.
+extern "C" int d3d8gles_SetDrawCategory(int category);
+#define D3D8GLES_DRAWCAT_TREES 7
+#endif
 void DoTrees(RenderInfoClass & rinfo)
 {
+#if defined(__ANDROID__)
+	const int gxPrevCat = d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_TREES);
+	struct GxCatRestore { int prev; ~GxCatRestore() { d3d8gles_SetDrawCategory(prev); } } gxCatRestore{gxPrevCat};
+#endif
 	if (TheTerrainRenderObject) {
 		TheTerrainRenderObject->renderTrees(&rinfo.Camera);
 	}
