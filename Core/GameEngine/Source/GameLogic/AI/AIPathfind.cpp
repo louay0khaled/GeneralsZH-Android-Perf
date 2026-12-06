@@ -2063,9 +2063,30 @@ const Int COST_DIAGONAL = 14;
 const Real COST_TO_DISTANCE_FACTOR = 1.0f/10.0f;
 const Real COST_TO_DISTANCE_FACTOR_SQR = COST_TO_DISTANCE_FACTOR*COST_TO_DISTANCE_FACTOR;
 
+// TheSuperHackers @bugfix Mauller 21/11/2026 Improve distance to goal evaluation.
+// The octile distance uses the same 10/14 movement weights as the grid to prevent distance overestimation.
+// GeneralsZH-Android-Perf @bugfix v0.2 06/12/2026 Hand-port of THS 7a8afad71: our tree keeps the
+// pathfinder in the monolithic AIPathfind.cpp (no PathfindCell.cpp exists here yet),
+// so the cherry-pick could not apply; same logic, same RETAIL_COMPATIBLE_PATHFINDING guard.
+static UnsignedInt octileDistance(const PathfindCell *start, const PathfindCell *finish)
+{
+	DEBUG_ASSERTCRASH(start->hasInfo() && finish->hasInfo(), ("Has to have info."));
+	Int dx = start->getXIndex() - finish->getXIndex();
+	Int dy = start->getYIndex() - finish->getYIndex();
+	if (dx < 0) dx = -dx;
+	if (dy < 0) dy = -dy;
+	Int longest = dx > dy ? dx : dy;
+	Int shortest = dx > dy ? dy : dx;
+
+	return COST_ORTHOGONAL * longest + (COST_DIAGONAL - COST_ORTHOGONAL) * shortest;
+}
+
 UnsignedInt PathfindCell::costToGoal( PathfindCell *goal )
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
+#if RETAIL_COMPATIBLE_PATHFINDING
+	if (!s_useFixedPathfinding)
+	{
 	Int dx = m_info->m_pos.x - goal->getXIndex();
 	Int dy = m_info->m_pos.y - goal->getYIndex();
 #define NO_REAL_DIST
@@ -2085,6 +2106,12 @@ UnsignedInt PathfindCell::costToGoal( PathfindCell *goal )
 
 
 	return cost;
+	}
+	else
+#endif
+	{
+		return octileDistance(this, goal);
+	}
 }
 
 UnsignedInt PathfindCell::costToHierGoal( PathfindCell *goal )
@@ -2094,10 +2121,19 @@ UnsignedInt PathfindCell::costToHierGoal( PathfindCell *goal )
 		DEBUG_CRASH( ("Has to have info.") );
 		return 100000; //...patch hack 1.01
 	}
+#if RETAIL_COMPATIBLE_PATHFINDING
+	if (!s_useFixedPathfinding)
+	{
 	Int dx = m_info->m_pos.x - goal->getXIndex();
 	Int dy = m_info->m_pos.y - goal->getYIndex();
 	Int cost = REAL_TO_INT_FLOOR(COST_ORTHOGONAL*sqrt(dx*dx + dy*dy) + 0.5f);
 	return cost;
+	}
+	else
+#endif
+	{
+		return octileDistance(this, goal);
+	}
 }
 
 UnsignedInt PathfindCell::costSoFar( PathfindCell *parent )
