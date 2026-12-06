@@ -95,6 +95,9 @@ static void drawFramerateBar();
 #include "W3DDevice/GameClient/W3DTerrainTracks.h"
 #include "W3DDevice/GameClient/W3DWater.h"
 #include "W3DDevice/GameClient/W3DVideoBuffer.h"
+
+// GeneralsX @bugfix Muse 06/12/2026 Include Renderer.h: this TU calls Renderer:: capability queries (Android CI: use of undeclared identifier 'Renderer').
+#include "WW3D2/Renderer.h"
 #include "W3DDevice/GameClient/W3DShaderManager.h"
 #include "W3DDevice/GameClient/W3DDebugDisplay.h"
 #include "W3DDevice/GameClient/W3DProjectedShadow.h"
