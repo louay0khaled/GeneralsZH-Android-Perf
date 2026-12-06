@@ -1,0 +1,534 @@
+From 3d4b32920e0fbb4f5bba7d7a8a5b92752af22817 Mon Sep 17 00:00:00 2001
+From: Muse <muse@local>
+Date: Sun, 6 Dec 2026 16:12:04 +0000
+Subject: [PATCH] fix(ww3d2): fix run #7 compile errors (atlas redefinition,
+ PAGE_SIZE macro, Assign_No_Add_Ref)
+
+- sortingrenderer.cpp: remove the duplicate Same_Render_State added
+  by the atlas cherry-pick; the base tree's null-safe version stays.
+- textureatlas.h/.cpp: rename PAGE_SIZE to ATLAS_PAGE_SIZE; the name
+  collides with the Android NDK PAGE_SIZE macro (4096).
+- ref_ptr.h: port Assign_No_Add_Ref from upstream GeneralsX; the
+  atlas and particle-batching call sites require it.
+---
+ .../Source/WWVegas/WW3D2/sortingrenderer.cpp  | 33 -------------------
+ .../Source/WWVegas/WW3D2/textureatlas.cpp     | 12 +++----
+ .../Source/WWVegas/WW3D2/textureatlas.h       |  6 ++--
+ Core/Libraries/Source/WWVegas/WWLib/ref_ptr.h | 14 ++++++++
+ 4 files changed, 23 insertions(+), 42 deletions(-)
+
+diff --git a/Core/Libraries/Source/WWVegas/WW3D2/sortingrenderer.cpp b/Core/Libraries/Source/WWVegas/WW3D2/sortingrenderer.cpp
+index a5141d0f4..7bf1b4ef5 100644
+--- a/Core/Libraries/Source/WWVegas/WW3D2/sortingrenderer.cpp
++++ b/Core/Libraries/Source/WWVegas/WW3D2/sortingrenderer.cpp
+@@ -402,39 +402,6 @@ void SortingRendererClass::Insert_To_Sorting_Pool(SortingNodeStruct* state)
+ 	overlapping_node_count++;
+ }
+ 
+-// ----------------------------------------------------------------------------
+-//static unsigned prevLight = 0xffffffff;
+-
+-static bool Same_Render_State(const RenderStateStruct& a, const RenderStateStruct& b)
+-{
+-	if (a.shader.Get_Bits() != b.shader.Get_Bits() || a.material != b.material)
+-	{
+-		return false;
+-	}
+-
+-	for (int i = 0; i < DX8Wrapper::Get_Current_Caps()->Get_Max_Textures_Per_Pass(); ++i)
+-	{
+-		if (a.Textures[i] != b.Textures[i])
+-		{
+-			return false;
+-		}
+-	}
+-
+-	if (memcmp(&a.world, &b.world, sizeof(a.world)) != 0 ||
+-	    memcmp(&a.view, &b.view, sizeof(a.view)) != 0)
+-	{
+-		return false;
+-	}
+-
+-	if (a.material->Get_Lighting() &&
+-	    (memcmp(a.LightEnable, b.LightEnable, sizeof(a.LightEnable)) != 0 ||
+-	     memcmp(a.Lights, b.Lights, sizeof(a.Lights)) != 0))
+-	{
+-		return false;
+-	}
+-
+-	return true;
+-}
+ 
+ static void Apply_Render_State(RenderStateStruct& render_state)
+ {
+diff --git a/Core/Libraries/Source/WWVegas/WW3D2/textureatlas.cpp b/Core/Libraries/Source/WWVegas/WW3D2/textureatlas.cpp
+index 4308ba838..2b12c8276 100644
+--- a/Core/Libraries/Source/WWVegas/WW3D2/textureatlas.cpp
++++ b/Core/Libraries/Source/WWVegas/WW3D2/textureatlas.cpp
+@@ -127,7 +127,7 @@ TextureAtlasClass::TextureLocation TextureAtlasClass::Pack_Texture(const Texture
+ 	// Check size constraints.
+ 	const bool powerOfTwo = WWMath::Is_Power_Of_2(width) && WWMath::Is_Power_Of_2(height);
+ 	const bool largeEnough = width >= TextureAtlas::PADDING && height >= TextureAtlas::PADDING;
+-	const bool fitsOnPage = cellWidth <= TextureAtlas::PAGE_SIZE && cellHeight <= TextureAtlas::PAGE_SIZE;
++	const bool fitsOnPage = cellWidth <= TextureAtlas::ATLAS_PAGE_SIZE && cellHeight <= TextureAtlas::ATLAS_PAGE_SIZE;
+ 	if (!powerOfTwo || !largeEnough || !fitsOnPage)
+ 	{
+ 		return TextureLocation::Create_Invalid();
+@@ -144,7 +144,7 @@ TextureAtlasClass::TextureLocation TextureAtlasClass::Pack_Texture(const Texture
+ 	}
+ 
+ 	TextureLocation location;
+-	constexpr const float scale = 1.0f / TextureAtlas::PAGE_SIZE;
++	constexpr const float scale = 1.0f / TextureAtlas::ATLAS_PAGE_SIZE;
+ 	location.page = Pages[pageIndex].texture.Peek();
+ 	location.uvRect = RectClass((x + TextureAtlas::PADDING) * scale,
+ 	                             (y + TextureAtlas::PADDING) * scale,
+@@ -161,7 +161,7 @@ bool TextureAtlasClass::Allocate_Cell(const int width, const int height, int& pa
+ 		for (int r = 0; r < Pages[p].rows.size(); ++r)
+ 		{
+ 			Row& row = Pages[p].rows[r];
+-			if (row.height == height && row.usedWidth + width <= TextureAtlas::PAGE_SIZE)
++			if (row.height == height && row.usedWidth + width <= TextureAtlas::ATLAS_PAGE_SIZE)
+ 			{
+ 				pageIndex = p;
+ 				x = row.usedWidth;
+@@ -176,7 +176,7 @@ bool TextureAtlasClass::Allocate_Cell(const int width, const int height, int& pa
+ 	int newRowPage;
+ 	for (newRowPage = 0; newRowPage < Pages.size(); ++newRowPage)
+ 	{
+-		if (Pages[newRowPage].usedHeight + height <= TextureAtlas::PAGE_SIZE)
++		if (Pages[newRowPage].usedHeight + height <= TextureAtlas::ATLAS_PAGE_SIZE)
+ 		{
+ 			break;
+ 		}
+@@ -211,7 +211,7 @@ bool TextureAtlasClass::Create_Page()
+ 	}
+ 
+ 	Page page;
+-	page.texture.Assign_No_Add_Ref(NEW_REF(TextureClass, (TextureAtlas::PAGE_SIZE, TextureAtlas::PAGE_SIZE, WW3D_FORMAT_A8R8G8B8, (MipCountType)TextureAtlas::MIP_LEVEL_COUNT)));
++	page.texture.Assign_No_Add_Ref(NEW_REF(TextureClass, (TextureAtlas::ATLAS_PAGE_SIZE, TextureAtlas::ATLAS_PAGE_SIZE, WW3D_FORMAT_A8R8G8B8, (MipCountType)TextureAtlas::MIP_LEVEL_COUNT)));
+ 	page.usedHeight = 0;
+ 
+ 	// The device may give a different format, size or mip count than asked for. In that case a page cannot be created.
+@@ -224,7 +224,7 @@ bool TextureAtlasClass::Create_Page()
+ 
+ 	SurfaceClass::SurfaceDescription desc;
+ 	page.texture->Get_Level_Description(desc, 0);
+-	if (desc.Format != WW3D_FORMAT_A8R8G8B8 || desc.Width != TextureAtlas::PAGE_SIZE || desc.Height != TextureAtlas::PAGE_SIZE)
++	if (desc.Format != WW3D_FORMAT_A8R8G8B8 || desc.Width != TextureAtlas::ATLAS_PAGE_SIZE || desc.Height != TextureAtlas::ATLAS_PAGE_SIZE)
+ 	{
+ 		DEBUG_CRASH(("TextureAtlas: page has wrong format or size. Atlas disabled."));
+ 		AtlasDisabled = true;
+diff --git a/Core/Libraries/Source/WWVegas/WW3D2/textureatlas.h b/Core/Libraries/Source/WWVegas/WW3D2/textureatlas.h
+index 84f248818..7f64d3e07 100644
+--- a/Core/Libraries/Source/WWVegas/WW3D2/textureatlas.h
++++ b/Core/Libraries/Source/WWVegas/WW3D2/textureatlas.h
+@@ -30,18 +30,18 @@ namespace TextureAtlas
+ constexpr const int MIP_LEVEL_COUNT = 5;
+ constexpr const int PADDING = 1 << (MIP_LEVEL_COUNT - 1);    // Pad the largest mip with a power-of-two value such that the smallest mip gets a 1 px pad.
+                                                              // For example, with 5 mips the padding per level is 16, 8, 4, 2, 1 px.
+-constexpr const int PAGE_SIZE = 2048 + (2048 / 256) * 2 * PADDING;    // Size takes into account padding for more efficient packing.
++constexpr const int ATLAS_PAGE_SIZE = 2048 + (2048 / 256) * 2 * PADDING;    // Size takes into account padding for more efficient packing.
+                                                                       // Optimized for the commonly seen texture size 256^2.
+ constexpr const int MAX_PAGES = 4;
+ constexpr const int DEFAULT_MAX_PACKS_PER_FRAME = 2;    // Spreads a burst of new textures over several frames.
+-static_assert(PAGE_SIZE % PADDING == 0, "Page must be sized to a multiple of padding");
++static_assert(ATLAS_PAGE_SIZE % PADDING == 0, "Page must be sized to a multiple of padding");
+ }    // namespace TextureAtlas
+ 
+ /// Packs textures into shared atlas pages.
+ /// The atlas is lazy-loading, which means that is not guaranteed that a texture will be inserted on the current frame.
+ /// Any W3D device using this atlas therefore should have a fallback rendering method that uses the source texture instead.
+ ///
+-/// Page: a texture of size PAGE_SIZE^2 that contains cells.
++/// Page: a texture of size ATLAS_PAGE_SIZE^2 that contains cells.
+ /// Cell: one texture plus its padding, a border of repeated edge texels that keeps filtering from reaching a neighbour.
+ /// Row: a strip across a page holding cells of the same height, left to right.
+ /// Premultiply: optionally multiplies a cell's color by its alpha.
+diff --git a/Core/Libraries/Source/WWVegas/WWLib/ref_ptr.h b/Core/Libraries/Source/WWVegas/WWLib/ref_ptr.h
+index 4318d1811..fc0212040 100644
+--- a/Core/Libraries/Source/WWVegas/WWLib/ref_ptr.h
++++ b/Core/Libraries/Source/WWVegas/WWLib/ref_ptr.h
+@@ -329,6 +329,20 @@ class RefCountPtr
+ 			return *this;
+ 		}
+ 
++		// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ref_ptr.h): Assign_No_Add_Ref was missing here, breaking TUs that assign NEW_REF/Get results (Android CI: no member named 'Assign_No_Add_Ref' in textureatlas.cpp).
++		// Assigns a pointer T and does not increment the reference counter of the passed object.
++		// Is generally used for objects returned by operator new and "Get" functions.
++		void Assign_No_Add_Ref(T *t)
++		{
++			WWASSERT(t == nullptr || t->Num_Refs() >= 1);
++
++			if (Referent) {
++				Referent->Release_Ref();
++			}
++
++			Referent = t;
++		}
++
+ 		~RefCountPtr()
+ 		{
+ 			if (Referent) {
+-- 
+2.43.0
+
+From 4f00669600e919e050fec4f6c879f780229810ea Mon Sep 17 00:00:00 2001
+From: Muse <muse@local>
+Date: Sun, 6 Dec 2026 17:51:28 +0000
+Subject: [PATCH] fix(build): port missing upstream APIs behind run #9 errors
+
+Run #9 failed with 16 targets: euler.cpp PI macro collision, missing
+Coord3D::asCoord2D, WWMath::Sqrtf, ParticleSys volume-depth constant,
+validateAlphaKeyframes, ParticleSystem alignment accessors, IRegion2D
+intersectWith, stringex unichar + duplicate definitions, ambiguous
+FFmpegFile::open overload, W3DTerrainParticles RefCountPtr include,
+and RefCountPtr operator=(T*) hidden behind an undefined macro.
+All pieces ported from upstream GeneralsX, same as the run #7 fixes.
+---
+ .../Include/GameClient/ParticleSys.h          |  6 ++++
+ .../Source/GameClient/System/ParticleSys.cpp  | 24 ++++++++++++++
+ .../GameClient/W3DTerrainParticles.h          |  2 ++
+ Core/Libraries/Include/Lib/BaseType.h         | 17 ++++++++++
+ .../Source/WWVegas/WWDownload/Download.cpp    |  2 +-
+ .../Source/WWVegas/WWDownload/FTP.cpp         |  2 +-
+ Core/Libraries/Source/WWVegas/WWLib/TARGA.cpp |  2 +-
+ .../Libraries/Source/WWVegas/WWLib/WWCommon.h |  3 +-
+ Core/Libraries/Source/WWVegas/WWLib/ref_ptr.h | 31 +++++++++----------
+ .../Source/WWVegas/WWLib/strtok_r.cpp         |  2 +-
+ .../Libraries/Source/WWVegas/WWMath/euler.cpp | 21 +++++++------
+ Core/Libraries/Source/WWVegas/WWMath/wwmath.h |  8 +++++
+ Core/Libraries/Source/debug/debug_stack.cpp   |  2 +-
+ Dependencies/Utility/Utility/stringex.h       |  3 ++
+ .../Include/VideoDevice/FFmpeg/FFmpegFile.h   |  2 --
+ 15 files changed, 92 insertions(+), 35 deletions(-)
+
+diff --git a/Core/GameEngine/Include/GameClient/ParticleSys.h b/Core/GameEngine/Include/GameClient/ParticleSys.h
+index 80c290be9..30ca141d1 100644
+--- a/Core/GameEngine/Include/GameClient/ParticleSys.h
++++ b/Core/GameEngine/Include/GameClient/ParticleSys.h
+@@ -61,6 +61,9 @@ enum ParticleSystemID CPP_11(: Int)
+ #define DEFAULT_VOLUME_PARTICLE_DEPTH ( 0 )//The Default is not to do the volume thing!
+ #define OPTIMUM_VOLUME_PARTICLE_DEPTH ( 6 )
+ 
++// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ParticleSys.h): INVALID_VOLUME_PARTICLE_DEPTH only exists upstream as a constexpr, and the cherry-picked ParticleSystemInfo::validate() compares against it (Android CI: use of undeclared identifier). The other depths stay as the existing macros here.
++constexpr const UnsignedInt INVALID_VOLUME_PARTICLE_DEPTH = 0; //The volume depth is not initialized
++
+ // TheSuperHackers @info The X and Y angles are not necessary for particles because there are only 2 placement modes:
+ // Billboard (always facing camera) and Ground Aligned, which overwrite any rotations on the X and Y axis by design.
+ // Therefore particles can only be rotated on the Z axis. Zero Hour never had X and Y angles, but Generals did.
+@@ -632,6 +635,9 @@ public:
+ 	Bool isUsingVolumeParticles() const { return m_particleType == VOLUME_PARTICLE; }
+ 	UnsignedInt getVolumeParticleDepth() const { return m_volumeParticleDepth; }
+ 
++	// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ParticleSys.h): getParticleAlignment/isFieldParticle were missing on ParticleSystem (inherited m_particleAlignment from ParticleSystemInfo, but not the accessors), breaking W3DParticleSys.cpp and ParticleSys.cpp (Android CI: no member named 'getParticleAlignment'/'isFieldParticle' in 'ParticleSystem').
++	ParticleAlignmentType getParticleAlignment() const { return m_particleAlignment; }
++	Bool isFieldParticle() const { return m_particleAlignment != PARTICLE_ALIGNMENT_BILLBOARD; }
+ 
+ 	ParticleShaderType getShaderType() const { return m_shaderType; }
+ 
+diff --git a/Core/GameEngine/Source/GameClient/System/ParticleSys.cpp b/Core/GameEngine/Source/GameClient/System/ParticleSys.cpp
+index 4422c5ea2..817f11b84 100644
+--- a/Core/GameEngine/Source/GameClient/System/ParticleSys.cpp
++++ b/Core/GameEngine/Source/GameClient/System/ParticleSys.cpp
+@@ -1079,6 +1079,30 @@ void ParticleSystemInfo::loadPostProcess()
+ 	validate();
+ }
+ 
++// ------------------------------------------------------------------------------------------------
++// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ParticleSys.cpp): validateAlphaKeyframes was missing, breaking ParticleSystemInfo::validate() (Android CI: use of undeclared identifier 'validateAlphaKeyframes').
++template <typename KeyframeType>
++static void validateAlphaKeyframes(KeyframeType *keys, Int keysSize)
++{
++	for (Int i = 1; i < keysSize; ++i)
++	{
++		UnsignedInt &prevFrame = keys[i - 1].frame;
++		UnsignedInt &currFrame = keys[i].frame;
++
++		// The key frames behind the first one end the sequence with frame zero.
++		if (currFrame == 0)
++			break;
++
++		if (currFrame <= prevFrame)
++		{
++			DEBUG_LOG(("validateAlphaKeyframes - Alpha%d is on frame %u and does not follow frame %u. It is moved to frame %u",
++				i + 1, currFrame, prevFrame, prevFrame + 1));
++
++			currFrame = prevFrame + 1;
++		}
++	}
++}
++
+ // ------------------------------------------------------------------------------------------------
+ void ParticleSystemInfo::validate()
+ {
+diff --git a/Core/GameEngineDevice/Include/W3DDevice/GameClient/W3DTerrainParticles.h b/Core/GameEngineDevice/Include/W3DDevice/GameClient/W3DTerrainParticles.h
+index 845afd935..a75a44efc 100644
+--- a/Core/GameEngineDevice/Include/W3DDevice/GameClient/W3DTerrainParticles.h
++++ b/Core/GameEngineDevice/Include/W3DDevice/GameClient/W3DTerrainParticles.h
+@@ -28,6 +28,8 @@
+ #include "WWLib/sharebuf.h"
+ #include "WWMath/vector3.h"
+ #include "WWMath/vector4.h"
++// GeneralsX @bugfix Muse 06/12/2026 Include ref_ptr.h like the sibling W3DParticleSys.h: this header uses RefCountPtr (Android CI: no template named 'RefCountPtr' in W3DTerrainParticles.h).
++#include "WWLib/ref_ptr.h"
+ 
+ namespace TerrainParticles
+ {
+diff --git a/Core/Libraries/Include/Lib/BaseType.h b/Core/Libraries/Include/Lib/BaseType.h
+index 868c4f35a..14f24efcf 100644
+--- a/Core/Libraries/Include/Lib/BaseType.h
++++ b/Core/Libraries/Include/Lib/BaseType.h
+@@ -600,6 +600,16 @@ struct IRegion2D
+ 	Int height() const { return hi.y - lo.y; }
+ 	Bool isInRegion( Int x, Int y ) const { return (lo.x < x) && (x < hi.x) && (lo.y < y) && (y < hi.y); }
+ 
++	// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (IRegion2D.h): intersectWith was missing, breaking W3DTerrainParticles.cpp (Android CI: no member named 'intersectWith' in 'IRegion2D'). Our ICoord2D has no updateMin/updateMax, so plain comparisons like uniteWith above.
++	// Keep only the overlapping portion of both regions.
++	void intersectWith( const IRegion2D &other )
++	{
++		if (other.lo.x > lo.x) lo.x = other.lo.x;
++		if (other.lo.y > lo.y) lo.y = other.lo.y;
++		if (other.hi.x < hi.x) hi.x = other.hi.x;
++		if (other.hi.y < hi.y) hi.y = other.hi.y;
++	}
++
+ 	// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (IRegion2D.h): uniteWith was missing here as well.
+ 	// Expand to include the other region.
+ 	void uniteWith( const IRegion2D &other )
+@@ -625,6 +635,13 @@ struct Coord3D
+ {
+ 	Real x, y, z;
+ 
++	// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (Coord3D.h): asCoord2D was missing, breaking AIPlayer.cpp (Android CI: no member named 'asCoord2D' in 'Coord3D').
++	Coord2D asCoord2D() const
++	{
++		const Coord2D xy = { x, y };
++		return xy;
++	}
++
+ 	Real length() const { return (Real)Sqrt( x*x + y*y + z*z ); }
+ 	Real lengthSqr() const { return ( x*x + y*y + z*z ); }
+ 
+diff --git a/Core/Libraries/Source/WWVegas/WWDownload/Download.cpp b/Core/Libraries/Source/WWVegas/WWDownload/Download.cpp
+index ae6044a7c..9bee40b15 100644
+--- a/Core/Libraries/Source/WWVegas/WWDownload/Download.cpp
++++ b/Core/Libraries/Source/WWVegas/WWDownload/Download.cpp
+@@ -39,7 +39,7 @@
+ // GeneralsX @bugfix Android port 16/09/2026 strlcpy is a BSD-ism MinGW's libc
+ // does not provide; stringex.h is this project's own portable implementation
+ // (Core/Libraries/Source/WWVegas/WWLib), already used elsewhere in WWVegas.
+-#include "stringex.h"
++#include "Utility/stringex.h"
+ #else
+ #include <string.h>
+ #define SEVERITY_ERROR 1
+diff --git a/Core/Libraries/Source/WWVegas/WWDownload/FTP.cpp b/Core/Libraries/Source/WWVegas/WWDownload/FTP.cpp
+index c65ef900a..a167e2f98 100644
+--- a/Core/Libraries/Source/WWVegas/WWDownload/FTP.cpp
++++ b/Core/Libraries/Source/WWVegas/WWDownload/FTP.cpp
+@@ -59,7 +59,7 @@
+ #define _S_IREAD 0x0100
+ #endif
+ // GeneralsX @bugfix Android port 16/09/2026 strlcpy: see Download.cpp's identical fix.
+-#include "stringex.h"
++#include "Utility/stringex.h"
+ // GeneralsX @bugfix Android port 16/09/2026 ARRAY_SIZE -- same missing-include
+ // pattern as everything else in this file; core_wwlib's own files get it for
+ // free through a shared PCH this target does not use.
+diff --git a/Core/Libraries/Source/WWVegas/WWLib/TARGA.cpp b/Core/Libraries/Source/WWVegas/WWLib/TARGA.cpp
+index 2785601b4..a723f7439 100644
+--- a/Core/Libraries/Source/WWVegas/WWLib/TARGA.cpp
++++ b/Core/Libraries/Source/WWVegas/WWLib/TARGA.cpp
+@@ -71,7 +71,7 @@
+ #include <malloc.h>
+ #endif
+ #include <memory.h>
+-#include "stringex.h"
++#include "Utility/stringex.h"
+ #ifdef TGA_USES_WWLIB_FILE_CLASSES
+ #include "WWFILE.h"
+ #include "ffactory.h"
+diff --git a/Core/Libraries/Source/WWVegas/WWLib/WWCommon.h b/Core/Libraries/Source/WWVegas/WWLib/WWCommon.h
+index 31ff51ad5..7c4195cdd 100644
+--- a/Core/Libraries/Source/WWVegas/WWLib/WWCommon.h
++++ b/Core/Libraries/Source/WWVegas/WWLib/WWCommon.h
+@@ -23,7 +23,8 @@
+ // GeneralsX @bugfix Muse 06/12/2026 Include Lib/PathUtil.h (upstream WWCommon.h does): it provides getFileName, used by FileTransfer.cpp and other GameEngine TUs (Android CI: use of undeclared identifier 'getFileName').
+ #include <Lib/PathUtil.h>
+ #include "STLUtils.h"
+-#include "stringex.h"
++// GeneralsX @bugfix Muse 06/12/2026 Use the Utility copy like upstream GeneralsX (WWCommon.h): the old WWLib copy and the Utility copy both define strlen_t/strlcpy_t/etc, so TUs including both got redefinitions (Android CI: redefinition of 'strlen_t' in WorldHeightMap.cpp). Upstream has no WWLib copy at all.
++#include "Utility/stringex.h"
+ #include <Utility/stdio_adapter.h>
+ #include <rts/profile.h>
+ 
+diff --git a/Core/Libraries/Source/WWVegas/WWLib/ref_ptr.h b/Core/Libraries/Source/WWVegas/WWLib/ref_ptr.h
+index fc0212040..f58eec557 100644
+--- a/Core/Libraries/Source/WWVegas/WWLib/ref_ptr.h
++++ b/Core/Libraries/Source/WWVegas/WWLib/ref_ptr.h
+@@ -270,33 +270,30 @@ class RefCountPtr
+ 			}
+ 		}
+ 
+-#ifdef ALLOW_AUTOMATIC_REF_COUNT_PTR_CONSTRUCTION
+-		const RefCountPtr<T> & operator =(T * object)
++		// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ref_ptr.h): operator=(T*) was hidden behind ALLOW_AUTOMATIC_REF_COUNT_PTR_CONSTRUCTION, which is never defined, so raw-pointer assignment had no viable overload (Android CI: no viable overloaded '=' in W3DParticleSys.cpp). Upstream defines it unconditionally.
++		// Assigns a pointer T and increments the reference counter of the passed object.
++		// Is generally used for objects returned by "Peek" functions.
++		// Prefer using constructor and assignment operator.
++		void Assign_Add_Ref(T *t)
+ 		{
+-			if (Referent == object) {
+-				return *this;
++			if (t != nullptr) {
++				t->Add_Ref();
+ 			}
+ 
+-			Referent = object;
+-
+-			if (Referent) {
+-				Referent->Add_Ref();
+-			}
+-
+-			return *this;
+-		}
+-#else
+-		const RefCountPtr<T> & operator =(DummyPtrType * dummy_ptr)
+-		{
+ 			if (Referent) {
+ 				Referent->Release_Ref();
+ 			}
+ 
+-			Referent = 0;
++			Referent = t;
++		}
+ 
++		// Assigns a pointer T and increments the reference counter of the passed object.
++		// Is generally used for objects returned by "Peek" functions.
++		const RefCountPtr<T> & operator =(T * object)
++		{
++			Assign_Add_Ref(object);
+ 			return *this;
+ 		}
+-#endif
+ 
+ 		template <class RHS>
+ 		const RefCountPtr<T> & operator =(const RefCountPtr<RHS> & rhs)
+diff --git a/Core/Libraries/Source/WWVegas/WWLib/strtok_r.cpp b/Core/Libraries/Source/WWVegas/WWLib/strtok_r.cpp
+index 66d0a1957..73e94116d 100644
+--- a/Core/Libraries/Source/WWVegas/WWLib/strtok_r.cpp
++++ b/Core/Libraries/Source/WWVegas/WWLib/strtok_r.cpp
+@@ -36,7 +36,7 @@
+  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
+ 
+ #include "strtok_r.h"
+-#include "stringex.h"
++#include "Utility/stringex.h"
+ 
+ //
+ // Replacement for strtok() that doesn't use a static to
+diff --git a/Core/Libraries/Source/WWVegas/WWMath/euler.cpp b/Core/Libraries/Source/WWVegas/WWMath/euler.cpp
+index 5cf23f242..398bf08b7 100644
+--- a/Core/Libraries/Source/WWVegas/WWMath/euler.cpp
++++ b/Core/Libraries/Source/WWVegas/WWMath/euler.cpp
+@@ -219,22 +219,23 @@ void EulerAnglesClass::From_Matrix(const Matrix3D & M, int order)
+ 	// Trying to "clean" up the eulers, special cased for XYZr
+ 	if (order == EulerOrderXYZr) {
+ 
+-		const double PI = 3.141592654;
++		// GeneralsX @bugfix Muse 06/12/2026 PI collides with the #define PI macro from Lib/BaseTypeCore.h (reached via WWCommon.h -> PathUtil.h -> BaseType.h); upstream renamed it PIVal too.
++		const double PIVal = 3.141592654;
+ 
+-		double x2 = PI + Angle[0];
+-		double y2 = PI - Angle[1];
+-		double z2 = PI + Angle[2];
++		double x2 = PIVal + Angle[0];
++		double y2 = PIVal - Angle[1];
++		double z2 = PIVal + Angle[2];
+ 
+-		if (x2 > PI) {
+-			x2 = x2 - 2*PI;
++		if (x2 > PIVal) {
++			x2 = x2 - 2*PIVal;
+ 		}
+ 
+-		if (y2 > PI) {
+-			y2 = y2 - 2*PI;
++		if (y2 > PIVal) {
++			y2 = y2 - 2*PIVal;
+ 		}
+ 
+-		if (z2 > PI) {
+-			z2 = z2 - 2*PI;
++		if (z2 > PIVal) {
++			z2 = z2 - 2*PIVal;
+ 		}
+ 
+ 		double mag0 = Angle[0]*Angle[0] + Angle[1]*Angle[1] + Angle[2]*Angle[2];
+diff --git a/Core/Libraries/Source/WWVegas/WWMath/wwmath.h b/Core/Libraries/Source/WWVegas/WWMath/wwmath.h
+index ceab7deb3..1338259de 100644
+--- a/Core/Libraries/Source/WWVegas/WWMath/wwmath.h
++++ b/Core/Libraries/Source/WWVegas/WWMath/wwmath.h
+@@ -275,6 +275,8 @@ static WWINLINE bool			Is_Valid_Double(double x);
+ static WWINLINE float Normalize_Angle(float angle); // Normalizes the angle to the range -PI..PI
+ 
+ // GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (wwmath.h): Div_Safe was missing, breaking AI.cpp/AIInfluenceMap.cpp (Android CI: no member named 'Div_Safe' in 'WWMath').
++// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (wwmath.h): Sqrtf was missing, breaking AIPlayer.cpp (Android CI: no member named 'Sqrtf' in 'WWMath').
++static WWINLINE float	Sqrtf(float x);
+ static WWINLINE float	Div_Safe(float dividend, float divisor, float epsilon = WWMATH_EPSILON);
+ static WWINLINE double	Div_Safe(double dividend, double divisor, double epsilon = WWMATH_EPSILON);
+ 
+@@ -876,3 +878,9 @@ WWINLINE double WWMath::Div_Safe(double dividend, double divisor, double epsilon
+ 	return dividend / divisor;
+ #endif
+ }
++
++// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (wwmath.h): Sqrtf was missing. Upstream routes to gm_sqrtf under USE_DETERMINISTIC_MATH, but this tree has no gm_ functions; bionic sqrtf is IEEE correctly-rounded, so results agree across ARM64 devices (PC cross-play is off).
++WWINLINE float WWMath::Sqrtf(float x)
++{
++	return sqrtf(x);
++}
+diff --git a/Core/Libraries/Source/debug/debug_stack.cpp b/Core/Libraries/Source/debug/debug_stack.cpp
+index 396a2754d..ea21eba80 100644
+--- a/Core/Libraries/Source/debug/debug_stack.cpp
++++ b/Core/Libraries/Source/debug/debug_stack.cpp
+@@ -30,7 +30,7 @@
+ #include "debug.h"
+ #include "debug_stack.h"
+ #include <windows.h>
+-#include "stringex.h"
++#include "Utility/stringex.h"
+ #include <imagehlp.h>
+ 
+ // Definitions to allow run-time linking to the dbghelp.dll functions.
+diff --git a/Dependencies/Utility/Utility/stringex.h b/Dependencies/Utility/Utility/stringex.h
+index 1a98c79b7..e2a353969 100644
+--- a/Dependencies/Utility/Utility/stringex.h
++++ b/Dependencies/Utility/Utility/stringex.h
+@@ -22,6 +22,9 @@
+ #include <ctype.h>
+ #include <cwctype>
+ 
++// GeneralsX @bugfix Muse 06/12/2026 unichar is wchar_t (upstream Dependencies/Precompiled/Precompiled/unichar.h); Android TUs include this header without the PCH that defines it upstream (Android CI: unknown type name 'unichar').
++typedef wchar_t unichar;
++
+ 
+ // Declaration
+ 
+diff --git a/GeneralsMD/Code/GameEngineDevice/Include/VideoDevice/FFmpeg/FFmpegFile.h b/GeneralsMD/Code/GameEngineDevice/Include/VideoDevice/FFmpeg/FFmpegFile.h
+index 88b2f0362..8d162609a 100644
+--- a/GeneralsMD/Code/GameEngineDevice/Include/VideoDevice/FFmpeg/FFmpegFile.h
++++ b/GeneralsMD/Code/GameEngineDevice/Include/VideoDevice/FFmpeg/FFmpegFile.h
+@@ -37,8 +37,6 @@ public:
+     FFmpegFile(File *file);
+     ~FFmpegFile();
+ 
+-    bool open(File *file);
+-
+     // GeneralsX @bugfix Muse 06/12/2026 Port the Core FFmpegFile API: the Core FFmpegFile.cpp is compiled into this target against this header (Android CI: unknown type name 'OpenMode').
+     enum OpenMode { AllStreams, LoopingAudio };
+     Bool open(File *file, OpenMode mode = AllStreams);
+-- 
+2.43.0
+
