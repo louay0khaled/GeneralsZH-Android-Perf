@@ -96,6 +96,7 @@ public:
 	Real getSpeechVolume();
 	Real getMusicVolume();
 	Real getMoneyTransactionVolume() const;
+	Bool getPlayAudioInBackground() const;
 	Bool saveCameraInReplays();
 	Bool useCameraInReplays();
 	Bool getPlayerObserverEnabled() const;
@@ -131,6 +132,8 @@ public:
 	Bool getShowMoneyPerMinute() const;
 
 	Real getMaxCameraHeight() const;
+	// GeneralsX @feature grege117 20/11/2026 Expose the configurable wheel zoom step count.
+	Int getWheelZoomStepCount() const;
 	Real getMinCameraHeight() const;
 	Int getStartCameraHeight() const; // GeneralsX @feature Android port 13/11/2026 Issue #82; 0 = the maximum
 	Real getCameraPitch() const;

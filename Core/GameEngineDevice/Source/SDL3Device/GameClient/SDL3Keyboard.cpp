@@ -362,7 +362,10 @@ KeyVal SDL3Keyboard::translateScanCodeToKeyVal(SDL_Scancode scan)
 		case SDL_SCANCODE_X: return KEY_X;
 		case SDL_SCANCODE_Y: return KEY_Y;
 		case SDL_SCANCODE_Z: return KEY_Z;
-		
+
+		// GeneralsX @bugfix 16/11/2026 Map punctuation, numpad and lock keys so they work as hotkeys on macOS and Linux too (kept only SDL_SCANCODE_NONUSHASH here; every other case in this block duplicated one above and broke the build).
+		case SDL_SCANCODE_NONUSHASH: return KEY_BACKSLASH;
+
 		default:
 			// No retail binding for this key (media/system keys, for example).
 			return KEY_NONE;

@@ -13,6 +13,7 @@ set(WW3D2_SRC
     #assetmgr.h
     assetstatus.cpp
     assetstatus.h
+    Backend/DX8Backend.cpp
     bitmaphandler.cpp
     bitmaphandler.h
     bmp2d.cpp
@@ -160,6 +161,7 @@ set(WW3D2_SRC
     #render2d.h
     render2dsentence.cpp
     render2dsentence.h
+    Renderer.h
     renderobjectrecycler.cpp
     renderobjectrecycler.h
     rendobj.cpp
@@ -207,6 +209,8 @@ set(WW3D2_SRC
     textdraw.h
     texture.cpp
     texture.h
+    textureatlas.cpp
+    textureatlas.h
     texturefilter.cpp
     texturefilter.h
     textureloader.cpp

@@ -2211,6 +2211,8 @@ void MilesAudioManager::processPlayingList()
 					Real z = pos->z;
 					DEBUG_ASSERTCRASH(playing->m_3DSample, ("3D Sample is not expected to be null"));
 					AIL_set_3D_position( playing->m_3DSample, x, y, z );
+					// GeneralsX @bugfix arcticdolphin 13/10/2026 Apply the range volume fade every frame, not only when the sound starts.
+					AIL_set_3D_sample_volume(playing->m_3DSample, getEffectiveVolume(playing->m_audioEventRTS));
 				}
 			}
 		}

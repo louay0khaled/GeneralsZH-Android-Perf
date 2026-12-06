@@ -10159,7 +10159,8 @@ void _writeSingleParticleSystem( File *out, ParticleSystemTemplate *templ )
 	}
 
 	thisEntry.append(SEP_HEAD).append(F_ISHOLLOW).append(EQ_WITH_SPACES).append((templ->m_isEmissionVolumeHollow ? STR_TRUE : STR_FALSE)).append(SEP_EOL);
-	thisEntry.append(SEP_HEAD).append(F_ISXYPLANAR).append(EQ_WITH_SPACES).append((templ->m_isGroundAligned ? STR_TRUE : STR_FALSE)).append(SEP_EOL);
+	// GeneralsX @bugfix Muse 06/12/2026 m_isGroundAligned exists in neither tree; "ground aligned" is the XY-planar alignment (PARTICLE_ALIGNMENT_XYPLANAR). (Android CI: no member named 'm_isGroundAligned' in 'ParticleSystemTemplate').
+	thisEntry.append(SEP_HEAD).append(F_ISXYPLANAR).append(EQ_WITH_SPACES).append(((templ->m_particleAlignment == ParticleSystemTemplate::PARTICLE_ALIGNMENT_XYPLANAR) ? STR_TRUE : STR_FALSE)).append(SEP_EOL);
 	thisEntry.append(SEP_HEAD).append(F_ISEMITABOVEGROUNDONLY).append(EQ_WITH_SPACES).append((templ->m_isEmitAboveGroundOnly ? STR_TRUE : STR_FALSE)).append(SEP_EOL);
 	thisEntry.append(SEP_HEAD).append(F_ISPARTICLEUPTOWARDSEMITTER).append(EQ_WITH_SPACES).append((templ->m_isParticleUpTowardsEmitter ? STR_TRUE : STR_FALSE)).append(SEP_EOL);
 
@@ -10230,15 +10231,12 @@ static void _updateAndSetCurrentSystem()
 			// to be a tiny memory overwrite, now it is a crash since destroy() now has a function call.
 
 			ParticleSystemTemplate *parentTemp = TheParticleSystemManager->findParentTemplate(pTemp->getName(), 0);
-			if (parentTemp) {
-				ParticleSystem *parentSystem = nullptr;
-				parentSystem = TheParticleSystemManager->createParticleSystem(parentTemp);
+			ParticleSystem *parentSystem = TheParticleSystemManager->createParticleSystem(parentTemp);
 
-				if (parentSystem) {
-					ParticleSystem::mergeRelatedParticleSystems(parentSystem, st_particleSystem, true);
-					parentSystem->stop();
-					parentSystem->destroy();
-				}
+			if (parentSystem) {
+				ParticleSystem::mergeRelatedParticleSystems(parentSystem, st_particleSystem, true);
+				parentSystem->stop();
+				parentSystem->destroy();
 			}
 
 			Coord3D pos;

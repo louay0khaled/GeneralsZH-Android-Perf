@@ -91,9 +91,9 @@ protected:
 
 	virtual void resetSubsystems();
 
-	Bool canUpdateGameLogic(UnsignedInt logicTimeQueryFlags);
+	Int canUpdateGameLogic(UnsignedInt logicTimeQueryFlags); ///< How many logic ticks are due this rendered frame (0, 1 or 2); network lockstep returns at most 1
 	Bool canUpdateNetworkGameLogic();
-	Bool canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags);
+	Int canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags); ///< Ticks due from the fixed-timestep accumulator (0, 1 or 2)
 
 	virtual FileSystem *createFileSystem();								///< Factory for FileSystem classes
 	virtual LocalFileSystem *createLocalFileSystem() = 0;	///< Factory for LocalFileSystem classes

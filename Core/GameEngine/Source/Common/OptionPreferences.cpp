@@ -791,6 +791,19 @@ Real OptionPreferences::getMoneyTransactionVolume() const
 	return volume;
 }
 
+Bool OptionPreferences::getPlayAudioInBackground() const
+{
+	OptionPreferences::const_iterator it = find("PlayAudioInBackground");
+	if (it == end())
+		return TheAudio->getAudioSettings()->m_playAudioInBackground;
+
+	if (stricmp(it->second.str(), "yes") == 0)
+	{
+		return TRUE;
+	}
+	return FALSE;
+}
+
 Int OptionPreferences::getNetworkLatencyFontSize()
 {
 	OptionPreferences::const_iterator it = find("NetworkLatencyFontSize");
@@ -914,6 +927,22 @@ Int OptionPreferences::getStartCameraHeight() const
 	if (val <= 0)
 		return 0;
 	return val > 3600 ? 3600 : val;
+}
+// GeneralsX @feature grege117 20/11/2026 Wheel zoom step count (Options.ini preference, clamped 1-20).
+Int OptionPreferences::getWheelZoomStepCount() const
+{
+	OptionPreferences::const_iterator it = find("WheelZoomStepCount");
+	if (it == end())
+	{
+		return TheGlobalData ? TheGlobalData->m_wheelZoomStepCount : 6;
+	}
+
+	Int val = atoi(it->second.str());
+	if (val < 1)
+		val = 1;
+	else if (val > 20)
+		val = 20;
+	return val;
 }
 
 Real OptionPreferences::getMinCameraHeight() const

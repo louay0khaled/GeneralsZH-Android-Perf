@@ -33,6 +33,7 @@
 
 // SYSTEM INCLUDES ////////////////////////////////////////////////////////////
 #include <stdlib.h>
+#include "WW3D2/Renderer.h"
 
 // USER INCLUDES //////////////////////////////////////////////////////////////
 #include "Lib/BaseType.h"
@@ -551,20 +552,27 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 	}
 	else
 	{
+		// GeneralsZH-Android-Perf v0.2: [GX-CULL] census for this pass (folded
+		// into the once-a-second line at the end of the loop below).
+		int gxCullTested = 0, gxCullCulled = 0, gxCullShroud = 0, gxCullSubmitted = 0;
 
 		// Loop over all top-level RenderObjects in this scene. If the bounding sphere is not in front
 		// of all the frustum planes, it is invisible.
 		for (it.First(); !it.Is_Done(); it.Next()) {
 
 			robj = it.Peek_Obj();
+			++gxCullTested;
 
 			if (robj->Is_Force_Visible()) {
 				robj->Set_Visible(true);
+				++gxCullSubmitted;
 			} else if (robj->Is_Hidden()) {
 				robj->Set_Visible(false);
 			} else {
 
 				bool isVisible=!camera->Cull_Sphere(robj->Get_Bounding_Sphere());
+				if (!isVisible)
+					++gxCullCulled;
 
 				if (isVisible)
 				{
@@ -575,6 +583,7 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 						if (draw->isDrawableEffectivelyHidden() || draw->getFullyObscuredByShroud())
 						{
 							isVisible = FALSE;
+							++gxCullShroud;
 						  robj->Set_Visible(isVisible);
             }
 						//assume normal rendering.
@@ -621,6 +630,8 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 					}
 				}
 
+				if (isVisible)
+					++gxCullSubmitted;
 				robj->Set_Visible(isVisible);
 			}
 
@@ -631,6 +642,33 @@ void RTS3DScene::Visibility_Check(CameraClass * camera)
 			//	if (robj->Is_Really_Visible()) {
 			//			robj->Prepare_LOD(*camera);
 			//		}
+		}
+
+		// GeneralsZH-Android-Perf v0.2: [GX-CULL] -- how much of the scene the
+		// frustum/shroud tests actually remove before drawing. Main pass only
+		// (the mirror pass above re-tests the same objects). Four integer
+		// increments per object; the line is emitted once a second, as per-frame
+		// averages, and only when gx_perf.txt is present, so the cost is zero
+		// otherwise. If culled/tested is small (<10%), the win is NOT in culling
+		// but in batching the visible set -- that measurement decides the v0.3
+		// culling work, not a guess.
+		{
+			static std::chrono::steady_clock::time_point s_cullWindowStart = std::chrono::steady_clock::now();
+			static int s_cullTested = 0, s_cullCulled = 0, s_cullShroud = 0, s_cullSubmitted = 0, s_cullFrames = 0;
+			s_cullTested += gxCullTested;
+			s_cullCulled += gxCullCulled;
+			s_cullShroud += gxCullShroud;
+			s_cullSubmitted += gxCullSubmitted;
+			++s_cullFrames;
+			const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+			if (std::chrono::duration<double>(now - s_cullWindowStart).count() >= 1.0 && s_cullFrames > 0)
+			{
+				GX_PERF_TRACE("[GX-CULL] frames=%d tested=%d culled=%d shroud=%d submitted=%d\n",
+					s_cullFrames, s_cullTested / s_cullFrames, s_cullCulled / s_cullFrames,
+					s_cullShroud / s_cullFrames, s_cullSubmitted / s_cullFrames);
+				s_cullWindowStart = now;
+				s_cullTested = s_cullCulled = s_cullShroud = s_cullSubmitted = s_cullFrames = 0;
+			}
 		}
 	}
 
@@ -965,7 +1003,7 @@ void RTS3DScene::Flush(RenderInfoClass & rinfo)
 #ifdef USE_NON_STENCIL_OCCLUSION
 	flushOccludedObjects(rinfo);
 #else
-	if (DX8Wrapper::Has_Stencil())
+	if (Renderer::Has_Stencil())
 		flushOccludedObjectsIntoStencil(rinfo);
 #endif
 
@@ -1092,10 +1130,10 @@ void RTS3DScene::updatePlayerColorPasses()
 void RTS3DScene::Render(RenderInfoClass & rinfo)
 {
 	//USE_PERF_TIMER(NonTerrainRender)
-	DX8Wrapper::Set_Fog(FogEnabled, FogColor, FogStart, FogEnd);
+	Renderer::Set_Fog(FogEnabled, FogColor, FogStart, FogEnd);
 
 	//Override the behind building selection if it's not available on current hardware (needs stencil).
-	TheWritableGlobalData->m_enableBehindBuildingMarkers = TheWritableGlobalData->m_enableBehindBuildingMarkers && DX8Wrapper::Has_Stencil();
+	TheWritableGlobalData->m_enableBehindBuildingMarkers = TheWritableGlobalData->m_enableBehindBuildingMarkers && Renderer::Has_Stencil();
 
 	if (Get_Extra_Pass_Polygon_Mode() == EXTRA_PASS_DISABLE)
 	{
@@ -1392,11 +1430,11 @@ void renderStenciledPlayerColor( UnsignedInt color, UnsignedInt stencilRef, Bool
     v[2].color = color;
     v[3].color = color;
 
-	DX8Wrapper::Set_Shader(PlayerColorShader);
+	Renderer::Set_Shader(PlayerColorShader);
 	VertexMaterialClass *vmat=VertexMaterialClass::Get_Preset(VertexMaterialClass::PRELIT_DIFFUSE);
-	DX8Wrapper::Set_Material(vmat);
+	Renderer::Set_Material(vmat);
 	REF_PTR_RELEASE(vmat);
-	DX8Wrapper::Apply_Render_State_Changes();	//force update all render states
+	Renderer::Apply_Render_State_Changes();	//force update all render states
 
 	LPDIRECT3DDEVICE8 m_pDev=DX8Wrapper::_Get_D3D_Device8();
 
@@ -1470,8 +1508,21 @@ void renderStenciledPlayerColor( UnsignedInt color, UnsignedInt stencilRef, Bool
 }
 
 #define MAX_VISIBLE_OCCLUDED_PLAYER_OBJECTS	512 //maximum number of occluded objects permitted per player
+#if defined(__ANDROID__)
+// GeneralsZH-Android-Perf v0.2 - draw-category hook (Step 0 of the draw-call
+// work: split the "other" bucket). Forward-declared rather than including
+// d3d8gles.h: that header is not on the gameenginedevice target's include path,
+// and everything links into the same libmain.so. Values must match the enum in
+// Core/Libraries/Source/d3d8gles/include/d3d8gles.h.
+extern "C" int d3d8gles_SetDrawCategory(int category);
+#define D3D8GLES_DRAWCAT_STENCIL 10
+#endif
 void RTS3DScene::flushOccludedObjectsIntoStencil(RenderInfoClass & rinfo)
 {
+#if defined(__ANDROID__)
+	const int gxPrevCat = d3d8gles_SetDrawCategory(D3D8GLES_DRAWCAT_STENCIL);
+	struct GxCatRestore { int prev; ~GxCatRestore() { d3d8gles_SetDrawCategory(prev); } } gxCatRestore{gxPrevCat};
+#endif
 	RenderObjClass *robj;
 	Drawable *draw;
 	RenderObjClass *playerObjects[MAX_PLAYER_COUNT][MAX_VISIBLE_OCCLUDED_PLAYER_OBJECTS];
@@ -1704,7 +1755,7 @@ void RTS3DScene::flushOccludedObjects(RenderInfoClass & rinfo)
 	{
 		const Int localPlayerIndex = rts::getObservedOrLocalPlayerIndex_Safe();
 
-		if (DX8Wrapper::Has_Stencil())	//just in case we have shadows, disable them over occluded pixels.
+		if (Renderer::Has_Stencil())	//just in case we have shadows, disable them over occluded pixels.
 		{
 			//Set all stencil pixels of potentially occluded objects to 128.
 			DX8Wrapper::Set_DX8_Render_State(D3DRS_STENCILENABLE, TRUE );
@@ -1743,7 +1794,7 @@ void RTS3DScene::flushOccludedObjects(RenderInfoClass & rinfo)
 		//Now draw the normal models so they cover up the colored models on any pixels that
 		//Normal models will clear stencil value from 128 back to 0 where the object pixels are
 		//not occluded but will leave  128 in stencil where still occluded.
-		if (DX8Wrapper::Has_Stencil())
+		if (Renderer::Has_Stencil())
 			DX8Wrapper::Set_DX8_Render_State(D3DRS_STENCILREF,      0 );
 
 		for (i=0; i<m_occludedObjectsCount; i++)
@@ -1796,29 +1847,6 @@ void RTS3DScene::flushTranslucentObjects(RenderInfoClass & rinfo)
 	//function gets called right after we flush regular render objects.
 	DX8Wrapper::Set_DX8_Render_State(D3DRS_AMBIENT,DX8Wrapper::Convert_Color(this->Get_Ambient_Light(),0.0f));
 }
-
-//=============================================================================
-// RTS3DScene::createLightsIterator
-//=============================================================================
-/** Returns an iterator of the lights in the scene. */
-//=============================================================================
-RefRenderObjListIterator * RTS3DScene::createLightsIterator()
-{
-	RefRenderObjListIterator * it = NEW RefRenderObjListIterator(&LightList);	// poolify
-	return it;
-}
-
-
-//=============================================================================
-// RTS3DScene::destroyLightsIterator
-//=============================================================================
-/** Destroys the iterator returned by createLightsIterator. */
-//=============================================================================
-void RTS3DScene::destroyLightsIterator(RefRenderObjListIterator * it)
-{
-	delete it;
-}
-
 
 //=============================================================================
 // RTS3DScene::addDynamicLight

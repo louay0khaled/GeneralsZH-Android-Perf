@@ -41,6 +41,9 @@ static void drawFramerateBar();
 // GeneralsX @build Android port GLES experiment - see gxTraceDisplayDrawPhase
 // in W3DDisplay::draw() below.
 #include "GXTrace.h"
+#ifdef SAGE_USE_SDL3
+#include "SDL3Device/SDL3SplashScreen.h"
+#endif
 // GeneralsX @bugfix BenderAI 13/02/2026 - io.h is Windows-specific, use unistd.h on Linux
 #ifdef _WIN32
 #include <io.h>
@@ -965,6 +968,7 @@ void W3DDisplay::init()
 			fprintf(stderr, "DEBUG: Showing SDL3 window after WW3D init...\n");
 			SDL_ShowWindow(TheSDL3Window);
 		}
+		gx::SDL3SplashScreen::dismiss();
 		#endif
 
 		WW3D::Set_Prelit_Mode( WW3D::PRELIT_MODE_LIGHTMAP_MULTI_PASS );
@@ -1634,6 +1638,12 @@ void W3DDisplay::gatherDebugStats()
 		Int onScreenParticleCount = TheParticleSystemManager->getOnScreenParticleCount();
 		unibuffer.format( L"Particles: %d in world, %d being displayed", totalParticles, onScreenParticleCount );
 		m_displayStrings[Particles]->setText( unibuffer );
+
+		//display the terrain-conforming particle load
+		unibuffer.format( L"Terrain Particles: %d tris, %d draws",
+			Debug_Statistics::Get_Terrain_Particle_Triangles(),
+			Debug_Statistics::Get_Terrain_Particle_Batches() );
+		m_displayStrings[TerrainParticles]->setText( unibuffer );
 
 		//display the number of objects in the world
 		UnsignedInt objCount = TheGameLogic->getObjectCount();

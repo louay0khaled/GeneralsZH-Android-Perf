@@ -44,6 +44,8 @@
 #include "Common/Recorder.h"
 #include "GXTrace.h"
 
+#include <chrono>
+
 
 #define PROFILE_ERROR_LIMIT	0.94f	//fraction of profiled result needed to get a match.  Allows some room for error/fluctuation.
 
@@ -757,9 +759,25 @@ DynamicGameLODLevel GameLODManager::findDynamicLODLevel(Real averageFPS)
 {
 	Int ifps=(Int)(averageFPS);	//convert to integer.
 
+	// GeneralsZH-Android-Perf v0.1: the INI thresholds were tuned for a
+	// 30 fps world, so on a 90/120 Hz panel the tiers step down far too
+	// late and the frame rate falls off a cliff under unit density
+	// instead of shedding load early. Raise each tier's floor to a
+	// 90 fps budget (never below the INI value, so a stricter INI still
+	// wins): stay VERY_HIGH only above ~82 fps, HIGH above ~52,
+	// MEDIUM above ~28. Visual load only -- the logic stays pinned to
+	// VeryHigh in lockstep games and replays (isLogicLODPinned), so
+	// simulation determinism is untouched. gx_nogovernor.txt restores
+	// the pure INI thresholds for an A/B run.
+	static const Int kGovernorMinFPS[DYNAMIC_GAME_LOD_COUNT] = { 0, 28, 52, 82 };
+	const Bool governor = GXTrace::isGovernorEnabled();
+
 	for (Int i=DYNAMIC_GAME_LOD_VERY_HIGH; i>=DYNAMIC_GAME_LOD_LOW; i--)
 	{	//check which of the LOD levels matches our fps
-		if (m_dynamicGameLODInfo[i].m_minFPS < ifps)
+		Int needFPS = m_dynamicGameLODInfo[i].m_minFPS;
+		if (governor && kGovernorMinFPS[i] > needFPS)
+			needFPS = kGovernorMinFPS[i];
+		if (needFPS < ifps)
 			return (DynamicGameLODLevel)i;
 	}
 	return DYNAMIC_GAME_LOD_LOW;	//none of the low levels were slow enough so pick the lowest.
@@ -777,6 +795,19 @@ Bool GameLODManager::setDynamicLODLevel(DynamicGameLODLevel level)
 {
 	if (level == DYNAMIC_GAME_LOD_UNKNOWN || m_currentDynamicLOD == level)
 		return FALSE;
+
+	// GeneralsZH-Android-Perf v0.1: hysteresis on the way up. Shedding
+	// load is immediate (a slow frame needs relief now), but climbing
+	// back waits 2.5 s after the last change, so a battle hovering at a
+	// tier boundary does not flap shadows/particles on and off.
+	static std::chrono::steady_clock::time_point s_lastTierChange;
+	const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+	if (GXTrace::isGovernorEnabled() && m_currentDynamicLOD != DYNAMIC_GAME_LOD_UNKNOWN
+		&& level > m_currentDynamicLOD
+		&& s_lastTierChange.time_since_epoch().count() != 0
+		&& now - s_lastTierChange < std::chrono::milliseconds(2500))
+		return FALSE;
+	s_lastTierChange = now;
 
 	// GeneralsX @feature Android port 22/09/2026 A frame-rate-driven tier change used to be
 	// invisible in the log, yet before isLogicLODPinned() it changed how many debris objects the

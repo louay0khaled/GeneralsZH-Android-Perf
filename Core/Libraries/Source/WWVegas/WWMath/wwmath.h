@@ -274,6 +274,10 @@ static WWINLINE bool			Is_Valid_Double(double x);
 
 static WWINLINE float Normalize_Angle(float angle); // Normalizes the angle to the range -PI..PI
 
+// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (wwmath.h): Div_Safe was missing, breaking AI.cpp/AIInfluenceMap.cpp (Android CI: no member named 'Div_Safe' in 'WWMath').
+static WWINLINE float	Div_Safe(float dividend, float divisor, float epsilon = WWMATH_EPSILON);
+static WWINLINE double	Div_Safe(double dividend, double divisor, double epsilon = WWMATH_EPSILON);
+
 };
 
 WWINLINE float WWMath::Sign(float val)
@@ -853,4 +857,22 @@ WWINLINE float WWMath::Inv_Sqrt(float a)
 WWINLINE float WWMath::Normalize_Angle(float angle)
 {
 	return angle - (WWMATH_TWO_PI * Floor((angle + WWMATH_PI) / WWMATH_TWO_PI));
+}
+
+WWINLINE float WWMath::Div_Safe(float dividend, float divisor, float epsilon)
+{
+#if USE_DETERMINISTIC_MATH
+	return dividend / max(divisor, epsilon);
+#else
+	return dividend / divisor;
+#endif
+}
+
+WWINLINE double WWMath::Div_Safe(double dividend, double divisor, double epsilon)
+{
+#if USE_DETERMINISTIC_MATH
+	return dividend / max(divisor, epsilon);
+#else
+	return dividend / divisor;
+#endif
 }

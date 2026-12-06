@@ -30,6 +30,7 @@
 #pragma once
 
 #include "Lib/BaseTypeCore.h"
+#include "Lib/BaseFunctions.h"
 #include "Lib/trig.h"
 #include <string.h>
 #include <math.h>
@@ -559,6 +560,25 @@ struct Region2D
 	Real width() const { return hi.x - lo.x; }
 	Real height() const { return hi.y - lo.y; }
 	Bool isInRegion( Real x, Real y ) const { return (lo.x < x) && (x < hi.x) && (lo.y < y) && (y < hi.y); }
+
+	// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (IRegion2D.h): uniteWith was missing, breaking AIPlayer.cpp (Android CI: no member named 'uniteWith' in 'Region2D').
+	// Expand to include the other region.
+	void uniteWith( const Region2D &other )
+	{
+		if (other.lo.x < lo.x) lo.x = other.lo.x;
+		if (other.lo.y < lo.y) lo.y = other.lo.y;
+		if (other.hi.x > hi.x) hi.x = other.hi.x;
+		if (other.hi.y > hi.y) hi.y = other.hi.y;
+	}
+
+	// Expand to include the point.
+	void uniteWith( const Coord2D &point )
+	{
+		if (point.x < lo.x) lo.x = point.x;
+		if (point.y < lo.y) lo.y = point.y;
+		if (point.x > hi.x) hi.x = point.x;
+		if (point.y > hi.y) hi.y = point.y;
+	}
 };
 
 struct IRegion2D
@@ -579,6 +599,25 @@ struct IRegion2D
 	Int width() const { return hi.x - lo.x; }
 	Int height() const { return hi.y - lo.y; }
 	Bool isInRegion( Int x, Int y ) const { return (lo.x < x) && (x < hi.x) && (lo.y < y) && (y < hi.y); }
+
+	// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (IRegion2D.h): uniteWith was missing here as well.
+	// Expand to include the other region.
+	void uniteWith( const IRegion2D &other )
+	{
+		if (other.lo.x < lo.x) lo.x = other.lo.x;
+		if (other.lo.y < lo.y) lo.y = other.lo.y;
+		if (other.hi.x > hi.x) hi.x = other.hi.x;
+		if (other.hi.y > hi.y) hi.y = other.hi.y;
+	}
+
+	// Expand to include the point.
+	void uniteWith( const ICoord2D &point )
+	{
+		if (point.x < lo.x) lo.x = point.x;
+		if (point.y < lo.y) lo.y = point.y;
+		if (point.x > hi.x) hi.x = point.x;
+		if (point.y > hi.y) hi.y = point.y;
+	}
 };
 
 

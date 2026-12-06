@@ -87,7 +87,13 @@ extern "C" int d3d8gles_SetDrawCategory(int category);
 enum {
 	D3D8GLES_DRAWCAT_TERRAIN = 4,  // HeightMapRenderObjClass::Render
 	D3D8GLES_DRAWCAT_SHADOWS = 5,  // W3DProjectedShadowManager::renderShadows
-	D3D8GLES_DRAWCAT_SKIN    = 6   // DX8SkinFVFCategoryContainer::Render
+	D3D8GLES_DRAWCAT_SKIN    = 6,  // DX8SkinFVFCategoryContainer::Render
+	// GeneralsZH-Android-Perf v0.2: Step 0 of the draw-call work splits the
+	// "other" bucket so the next optimization has a measured target.
+	D3D8GLES_DRAWCAT_TREES   = 7,  // DoTrees -- tree render objects
+	D3D8GLES_DRAWCAT_WATER   = 8,  // WaterRenderObjClass::Render
+	D3D8GLES_DRAWCAT_SMUDGE  = 9,  // W3DSmudgeManager::render -- heat distortion
+	D3D8GLES_DRAWCAT_STENCIL = 10  // RTS3DScene::flushOccludedObjectsIntoStencil
 };
 
 // GeneralsX @perf Android port 09/05/2026 UI cost breakdown. [GX-PERF-DISPLAY]

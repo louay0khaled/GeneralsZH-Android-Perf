@@ -627,12 +627,10 @@ void SlavedUpdate::setRepairState( RepairStates repairState )
 				if( !data->m_weldingSysName.isEmpty() )
 				{
 					const ParticleSystemTemplate *tmp = TheParticleSystemManager->findTemplate( data->m_weldingSysName );
-					if( tmp )
+					ParticleSystem *weldingSys = TheParticleSystemManager->createParticleSystem(tmp);
+					if( weldingSys )
 					{
-						ParticleSystem *weldingSys = TheParticleSystemManager->createParticleSystem(tmp);
-						if( weldingSys )
-						{
-							Coord3D pos;
+						Coord3D pos;
 							//Get the bone position
 							if( draw->getPristineBonePositions( data->m_weldingFXBone.str(), 0, &pos, nullptr, 1 ) )
 							{
@@ -654,8 +652,7 @@ void SlavedUpdate::setRepairState( RepairStates repairState )
 
 							AudioEventRTS soundToPlay = TheAudio->getMiscAudio()->m_repairSparks;
 							soundToPlay.setPosition( &pos );
-							TheAudio->addAudioEvent( &soundToPlay );
-						}
+						TheAudio->addAudioEvent( &soundToPlay );
 					}
 				}
 

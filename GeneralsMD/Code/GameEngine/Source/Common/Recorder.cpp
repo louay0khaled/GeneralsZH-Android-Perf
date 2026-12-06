@@ -1132,9 +1132,14 @@ public:
 	void setSawCRCMismatch() { m_sawCRCMismatch = TRUE; }
 	Bool sawCRCMismatch() const { return m_sawCRCMismatch; }
 
+	// GeneralsX @bugfix fbraz3 28/11/2026 Track number of replay CRC comparisons performed (#455).
+	void incrementCRCCompareCount() { ++m_crcCompareCount; }
+	UnsignedInt getCRCCompareCount() const { return m_crcCompareCount; }
+
 protected:
 
 	Bool m_sawCRCMismatch;
+	UnsignedInt m_crcCompareCount;
 	Bool m_skippedOne;
 	std::list< std::pair<UnsignedInt, UnsignedInt> > m_data;   // frame, crc
 	UnsignedInt m_localPlayer;
@@ -1144,6 +1149,7 @@ CRCInfo::CRCInfo(UnsignedInt localPlayer, Bool isMultiplayer)
 {
 	m_localPlayer = localPlayer;
 	m_sawCRCMismatch = FALSE;
+	m_crcCompareCount = 0;
 
 	// GeneralsX @bugfix Android port 20/09/2026 Restored from the GeneralsOnline
 	// PC client, which is the authority on what a recording means: in a
@@ -1200,6 +1206,11 @@ Bool CRCInfo::readCRC(UnsignedInt& out, UnsignedInt& outFrame)
 Bool RecorderClass::sawCRCMismatch() const
 {
 	return m_crcInfo->sawCRCMismatch();
+}
+
+UnsignedInt RecorderClass::getCRCCompareCount() const
+{
+	return m_crcInfo->getCRCCompareCount();
 }
 
 void RecorderClass::handleCRCMessage(UnsignedInt newCRC, Int playerIndex, Bool fromPlayback)
@@ -1272,6 +1283,19 @@ void RecorderClass::handleCRCMessage(UnsignedInt newCRC, Int playerIndex, Bool f
 			}
 		}
 		GXReplayCheck::noteCheckpoint(describedFrame, newCRC == playbackCRC, playbackCRC, newCRC);
+		// GeneralsX @bugfix fbraz3 28/11/2026 Record that a post-frame-0 CRC comparison actually executed (#455).
+		if (describedFrame > 0)
+		{
+			m_crcInfo->incrementCRCCompareCount();
+		}
+
+		// GeneralsX @tweak Meeseeks 19/11/2026 Emit Frame 100 CRC checkpoint in headless mode regardless of match/mismatch.
+		if (TheGlobalData && TheGlobalData->m_headless && describedFrame == 100)
+		{
+			fprintf(stderr, "[GeneralsX] REPLAY_CRC_CHECKPOINT frame=%u inGame=0x%08X replay=0x%08X\n",
+				describedFrame, playbackCRC, newCRC);
+			fflush(stderr);
+		}
 		//DEBUG_LOG(("RecorderClass::handleCRCMessage() - Comparing CRCs of InGame:%8.8X Replay:%8.8X Frame:%d from Player %d",
 		//	playbackCRC, newCRC, TheGameLogic->getFrame()-m_crcInfo->GetQueueSize()-1, playerIndex));
 		// GeneralsX @feature Android port 13/09/2026 Report every comparison, not a
