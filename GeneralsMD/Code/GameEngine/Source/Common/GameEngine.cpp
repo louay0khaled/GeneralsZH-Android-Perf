@@ -1102,7 +1102,7 @@ void GameEngine::resetSubsystems()
 }
 
 /// -----------------------------------------------------------------------------------------------
-Bool GameEngine::canUpdateGameLogic(UnsignedInt logicTimeQueryFlags)
+Int GameEngine::canUpdateGameLogic(UnsignedInt logicTimeQueryFlags)
 {
 	// This updates the paused game status of the game logic.
 	TheGameLogic->preUpdate();
@@ -1112,7 +1112,8 @@ Bool GameEngine::canUpdateGameLogic(UnsignedInt logicTimeQueryFlags)
 
 	if (TheNetwork != nullptr)
 	{
-		return canUpdateNetworkGameLogic();
+		// Network lockstep: exactly one logic step per ready network frame, never more.
+		return canUpdateNetworkGameLogic() ? 1 : 0;
 	}
 	else
 	{
@@ -1137,7 +1138,7 @@ Bool GameEngine::canUpdateNetworkGameLogic()
 }
 
 /// -----------------------------------------------------------------------------------------------
-Bool GameEngine::canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags)
+Int GameEngine::canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags)
 {
 	const Int logicTimeScaleFps = TheFramePacer->getActualLogicTimeScaleFps(logicTimeQueryFlags);
 	const Int maxRenderFps = TheFramePacer->getActualFramesPerSecondLimit();
@@ -1151,23 +1152,35 @@ Bool GameEngine::canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags)
 	if (useFastMode || logicTimeScaleFps >= maxRenderFps)
 	{
 		// Logic time scale is uncapped or larger equal Render FPS. Update straight away.
-		return true;
+		// GeneralsZH-Android-Perf v0.2: the accumulator holds no banked time on this
+		// path, so reset it -- otherwise a stale bank could fire a second tick on the
+		// first frame after fast mode ends.
+		m_logicTimeAccumulator = 0.0f;
+		return 1;
 	}
 	else
 	{
 		// TheSuperHackers @tweak xezon 06/08/2025
 		// The logic time step is now decoupled from the render update.
+		// GeneralsZH-Android-Perf v0.2: fixed-timestep accumulator + debt cap (Step 1 of
+		// the sim/render decoupling). Bank up to two ticks: a slow frame runs a second
+		// tick instead of dropping the game time, and leftover time is dropped rather
+		// than carried -- the game runs slower than asked after a hitch, never freezes
+		// catching up. Same frames in the same order, only grouped differently between
+		// draws: replays, saves and online CRC are unaffected. gx_noaccum.txt restores
+		// the old one-tick-per-frame bank.
 		const Real targetFrameTime = 1.0f / logicTimeScaleFps;
-		m_logicTimeAccumulator += min(TheFramePacer->getUpdateTime(), targetFrameTime);
+		const Int maxTicksPerFrame = GXTrace::isAccumEnabled() ? 2 : 1;
+		m_logicTimeAccumulator += min(TheFramePacer->getUpdateTime(), (Real)maxTicksPerFrame * targetFrameTime);
 
-		if (m_logicTimeAccumulator >= targetFrameTime)
+		Int ticks = 0;
+		while (m_logicTimeAccumulator >= targetFrameTime && ticks < maxTicksPerFrame)
 		{
 			m_logicTimeAccumulator -= targetFrameTime;
-			return true;
+			++ticks;
 		}
+		return ticks;
 	}
-
-	return false;
 }
 #if defined(GENERALS_ONLINE_HIGH_FPS_RENDER)
 extern NGMPGame* TheNGMPGame;
@@ -1436,9 +1449,24 @@ void GameEngine::update()
 		}
 
 		// TheSuperHackers @info Ignores frozen time because the script engine needs updating in the logic update regardless.
+		// GeneralsZH-Android-Perf v0.2: run however many logic ticks are due this rendered
+		// frame (0, 1 or 2 -- see canUpdateRegularGameLogic). A second tick repeats the
+		// same steps as gxCatchUpSpedUpLogic's extra steps: drain messages, preUpdate,
+		// and stop if a scheduled pause landed.
 		double logicUs = 0.0, stepUs = 0.0;
-		if (canUpdateGameLogic(FramePacer::IgnoreFrozenTime))
+		const Int gxLogicSteps = canUpdateGameLogic(FramePacer::IgnoreFrozenTime);
+		for (Int gxStep = 0; gxStep < gxLogicSteps; ++gxStep)
 		{
+			if (gxStep > 0)
+			{
+				TheMessageStream->propagateMessages();
+				TheGameLogic->preUpdate();
+				if (TheGameLogic->isGamePaused())
+					break;
+			}
+
+			std::chrono::steady_clock::time_point gxStepStart;
+			if (gxPerfTrace) gxStepStart = std::chrono::steady_clock::now();
 			TheGameLogic->UPDATE();
 			if (gxPerfTrace) gxT5 = std::chrono::steady_clock::now();
 
@@ -1450,8 +1478,8 @@ void GameEngine::update()
 			if (gxPerfTrace)
 			{
 				std::chrono::steady_clock::time_point gxT6 = std::chrono::steady_clock::now();
-				logicUs = std::chrono::duration<double, std::micro>(gxT5 - gxT4).count();
-				stepUs = std::chrono::duration<double, std::micro>(gxT6 - gxT5).count();
+				logicUs += std::chrono::duration<double, std::micro>(gxT5 - gxStepStart).count();
+				stepUs += std::chrono::duration<double, std::micro>(gxT6 - gxT5).count();
 			}
 		}
 
