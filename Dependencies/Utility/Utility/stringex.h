@@ -18,6 +18,8 @@
 
 #pragma once
 
+// GeneralsX @bugfix Muse 06/12/2026 The memcchr implementations below (stringex_memcchr*.inl) use uint32_t/uint64_t; include <cstdint> so this header is self-contained instead of relying on transitive includes (Android CI run #11 failed in the PCH on this header's missing .inl files).
+#include <cstdint>
 #include <string.h>
 #include <ctype.h>
 #include <cwctype>
