@@ -1149,15 +1149,17 @@ Real Path::computeFlightDistToGoal( const Coord3D *pos, Coord3D& goalPos )
 PathfindCellInfo *PathfindCellInfo::s_infoArray = nullptr;
 PathfindCellInfo *PathfindCellInfo::s_firstFree = nullptr;
 
+// GeneralsX @performance Muse 08/12/2026 Which cell zone slot the game reads
+// (dual-slot zone rebuild, ported from Reforged v4.3.2, GPL-3.0-or-later).
+// Outside the RETAIL_COMPATIBLE_PATHFINDING block below: the zone slots are
+// always compiled in.
+Int PathfindCell::s_zoneSlot = 0;
+
 #if RETAIL_COMPATIBLE_PATHFINDING
 // TheSuperHackers @info This variable is here so the code will run down the retail compatible path till a failure mode is hit
 // The pathfinding will then switch over to the corrected pathfinding code for SH clients
 Bool s_useFixedPathfinding = false;
 Bool s_forceCleanCells = false;
-
-// GeneralsX @performance Muse 08/12/2026 Which cell zone slot the game reads
-// (dual-slot zone rebuild, ported from Reforged v4.3.2, GPL-3.0-or-later).
-Int PathfindCell::s_zoneSlot = 0;
 
 void PathfindCellInfo::forceCleanPathFindCellInfos()
 {
