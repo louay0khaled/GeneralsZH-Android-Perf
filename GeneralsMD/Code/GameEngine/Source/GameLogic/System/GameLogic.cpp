@@ -4142,6 +4142,10 @@ void GameLogic::update()
 #endif
 
 	LatchRestore<Bool> inUpdateLatch(m_isInUpdate, TRUE);
+	// GeneralsX @performance Android port 08/12/2026 Logic sub-bucket
+	// timing (see GXTrace.h): brackets the whole tick so the frozen-time
+	// early return below still folds the script time it already spent.
+	GXTrace::LogicTickScope gxLogicTickScope;
 #ifdef DO_UNIT_TIMINGS
 	unitTimings();
 #endif
@@ -4200,6 +4204,7 @@ void GameLogic::update()
 
 	// update (execute) scripts
 	{
+		GXTrace::LogicPhaseTimer gxScriptTimer(GXTrace::LOGIC_BUCKET_SCRIPT);
 		TheScriptEngine->UPDATE();
 	}
 	GX_FP_BLAME("ScriptEngine", nullptr, nullptr);
@@ -4287,6 +4292,7 @@ void GameLogic::update()
 
 #ifdef ALLOW_NONSLEEPY_UPDATES
 	{
+		GXTrace::LogicPhaseTimer gxObjectsTimer(GXTrace::LOGIC_BUCKET_OBJECTS);
 		for (std::list<UpdateModulePtr>::const_iterator it = m_normalUpdates.begin(); it != m_normalUpdates.end(); ++it)
 		{
 			UpdateModulePtr u = *it;
@@ -4320,6 +4326,7 @@ void GameLogic::update()
 #endif
 
 	{
+		GXTrace::LogicPhaseTimer gxObjectsTimer(GXTrace::LOGIC_BUCKET_OBJECTS);
 		while (!m_sleepyUpdates.empty())
 		{
 			UpdateModulePtr u = peekSleepyUpdate();
@@ -4375,6 +4382,7 @@ void GameLogic::update()
 
 	// update the Artificial Intelligence system
 	{
+		GXTrace::LogicPhaseTimer gxAiTimer(GXTrace::LOGIC_BUCKET_AI);
 		TheAI->UPDATE();
 	}
 	GX_FP_BLAME("AI", nullptr, nullptr);

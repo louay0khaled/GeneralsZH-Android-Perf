@@ -45,6 +45,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
@@ -301,6 +302,189 @@ namespace GXTrace
 		const char *name = currentScriptSlot();
 		return (name != nullptr && name[0] != '\0') ? name : "engine";
 	}
+
+	// GeneralsX @performance Android port 08/12/2026 Logic sub-bucket timing.
+	// The [GX-PERF] "logic=" bucket says a tick was slow, never which part of
+	// the tick. Device logs showed single logic ticks of 1-3.4 s with render
+	// at ~11 ms, so the next log has to name the subsystem that owns such a
+	// tick. GameLogic::update() brackets its phases with the timers below:
+	// script (ScriptEngine), ai (TheAI player/team updates), objects (the
+	// update-module loops), and path (time inside Pathfinder A* entry
+	// points, wherever they are called from -- the pathfind queue inside
+	// AI::update or a synchronous findPath from an AIUpdate module). Phase
+	// timers report net of the path time accrued inside them, and "other"
+	// is the tick remainder (terrain logic, CRC, commands, recorder,
+	// destroy list, stores), so the five buckets always sum to the tick.
+	// Per one-second window (flushed by GameEngine next to [GX-PERF]) the
+	// window keeps per-tick averages, per-bucket single-tick maxima, and
+	// the worst tick's own split. Gated on isPerfEnabled() like the rest
+	// of [GX-PERF]: when off, no clock is read and behavior is unchanged.
+	// Timing reads only -- no ordering, RNG or gameplay effect.
+	enum LogicBucket
+	{
+		LOGIC_BUCKET_SCRIPT = 0,
+		LOGIC_BUCKET_AI,
+		LOGIC_BUCKET_PATH,
+		LOGIC_BUCKET_OBJECTS,
+		LOGIC_BUCKET_OTHER,
+		LOGIC_BUCKET_COUNT
+	};
+
+	struct LogicWindow
+	{
+		double sumUs[LOGIC_BUCKET_COUNT] = {};
+		double maxUs[LOGIC_BUCKET_COUNT] = {};
+		double worstTickUs = 0.0;
+		double worstUs[LOGIC_BUCKET_COUNT] = {};
+		int ticks = 0;
+	};
+
+	struct LogicStaging
+	{
+		bool active = false;
+		std::chrono::steady_clock::time_point tickStart;
+		double bucketUs[LOGIC_BUCKET_COUNT] = {};
+		double pathUs = 0.0;
+		int pathDepth = 0;
+		std::chrono::steady_clock::time_point pathStart;
+	};
+
+	inline LogicWindow &logicWindow()
+	{
+		static LogicWindow window;
+		return window;
+	}
+
+	inline LogicStaging &logicStaging()
+	{
+		static LogicStaging staging;
+		return staging;
+	}
+
+	inline void logicWindowClear()
+	{
+		logicWindow() = LogicWindow();
+	}
+
+	inline void logicTickBegin()
+	{
+		if (!isPerfEnabled())
+			return;
+		LogicStaging &s = logicStaging();
+		s = LogicStaging();
+		s.active = true;
+		s.tickStart = std::chrono::steady_clock::now();
+	}
+
+	inline void logicTickEnd()
+	{
+		LogicStaging &s = logicStaging();
+		if (!s.active)
+			return;
+		s.active = false;
+
+		const double totalUs = std::chrono::duration<double, std::micro>(
+			std::chrono::steady_clock::now() - s.tickStart).count();
+		double splitUs[LOGIC_BUCKET_COUNT];
+		splitUs[LOGIC_BUCKET_SCRIPT] = s.bucketUs[LOGIC_BUCKET_SCRIPT];
+		splitUs[LOGIC_BUCKET_AI] = s.bucketUs[LOGIC_BUCKET_AI];
+		splitUs[LOGIC_BUCKET_PATH] = s.pathUs;
+		splitUs[LOGIC_BUCKET_OBJECTS] = s.bucketUs[LOGIC_BUCKET_OBJECTS];
+		double otherUs = totalUs - (splitUs[LOGIC_BUCKET_SCRIPT] + splitUs[LOGIC_BUCKET_AI]
+			+ splitUs[LOGIC_BUCKET_PATH] + splitUs[LOGIC_BUCKET_OBJECTS]);
+		if (otherUs < 0.0)
+			otherUs = 0.0;
+		splitUs[LOGIC_BUCKET_OTHER] = otherUs;
+
+		LogicWindow &w = logicWindow();
+		for (int i = 0; i < LOGIC_BUCKET_COUNT; ++i)
+		{
+			w.sumUs[i] += splitUs[i];
+			if (splitUs[i] > w.maxUs[i])
+				w.maxUs[i] = splitUs[i];
+		}
+		if (totalUs > w.worstTickUs)
+		{
+			w.worstTickUs = totalUs;
+			for (int i = 0; i < LOGIC_BUCKET_COUNT; ++i)
+				w.worstUs[i] = splitUs[i];
+		}
+		++w.ticks;
+	}
+
+	inline void logicRecordPhase(int bucket, double netUs)
+	{
+		LogicStaging &s = logicStaging();
+		if (s.active && bucket >= 0 && bucket < LOGIC_BUCKET_COUNT)
+			s.bucketUs[bucket] += netUs;
+	}
+
+	// Depth-guarded so a findPath nested inside processPathfindQueue is
+	// counted once, as part of the outermost path scope.
+	inline void logicPathEnter()
+	{
+		if (!isPerfEnabled())
+			return;
+		LogicStaging &s = logicStaging();
+		if (s.pathDepth++ == 0)
+			s.pathStart = std::chrono::steady_clock::now();
+	}
+
+	inline void logicPathExit()
+	{
+		if (!isPerfEnabled())
+			return;
+		LogicStaging &s = logicStaging();
+		if (--s.pathDepth == 0 && s.active)
+		{
+			s.pathUs += std::chrono::duration<double, std::micro>(
+				std::chrono::steady_clock::now() - s.pathStart).count();
+		}
+		if (s.pathDepth < 0)
+			s.pathDepth = 0;
+	}
+
+	struct LogicTickScope
+	{
+		LogicTickScope() { logicTickBegin(); }
+		~LogicTickScope() { logicTickEnd(); }
+	};
+
+	struct LogicPathScope
+	{
+		LogicPathScope() { logicPathEnter(); }
+		~LogicPathScope() { logicPathExit(); }
+	};
+
+	// Times one GameLogic::update() phase net of any Pathfinder time
+	// accrued inside it (that time belongs to the path bucket).
+	struct LogicPhaseTimer
+	{
+		int bucket;
+		bool on;
+		std::chrono::steady_clock::time_point t0;
+		double path0;
+
+		explicit LogicPhaseTimer(int phaseBucket)
+			: bucket(phaseBucket), on(isPerfEnabled()), path0(0.0)
+		{
+			if (on)
+			{
+				t0 = std::chrono::steady_clock::now();
+				path0 = logicStaging().pathUs;
+			}
+		}
+
+		~LogicPhaseTimer()
+		{
+			if (!on)
+				return;
+			const double grossUs = std::chrono::duration<double, std::micro>(
+				std::chrono::steady_clock::now() - t0).count();
+			const double pathUs = logicStaging().pathUs - path0;
+			logicRecordPhase(bucket, grossUs - pathUs);
+		}
+	};
 
 }  // namespace GXTrace
 

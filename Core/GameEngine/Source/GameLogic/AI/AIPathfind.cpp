@@ -27,6 +27,7 @@
 // Author: Michael S. Booth, October 2001
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
+#include "GXTrace.h"
 #include "GameLogic/AIPathfind.h"
 
 #include "Common/PerfTimer.h"
@@ -6008,6 +6009,7 @@ void Pathfinder::doDebugIcons() {
  */
 Path *Pathfinder::getAircraftPath( const Object *obj, const Coord3D *to )
 {
+	GXTrace::LogicPathScope gxPathScope;
 	// for now, quick path objects don't pathfind, generally airborne units
 	// build a trivial one-node path containing destination, then avoid buildings.
 	Path *thePath = newInstance(Path);
@@ -6079,6 +6081,9 @@ Path *Pathfinder::getAircraftPath( const Object *obj, const Coord3D *to )
 //DECLARE_PERF_TIMER(processPathfindQueue)
 void Pathfinder::processPathfindQueue()
 {
+	// GeneralsX @performance Android port 08/12/2026 Logic sub-bucket
+	// timing: the queue (zone recalculation included) is path time.
+	GXTrace::LogicPathScope gxPathScope;
 	//USE_PERF_TIMER(processPathfindQueue)
 	if (!m_isMapReady) {
 		return;
@@ -6539,6 +6544,10 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
 Path *Pathfinder::findPath( Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 													 const Coord3D *rawTo)
 {
+	// GeneralsX @performance Android port 08/12/2026 Logic sub-bucket
+	// timing: synchronous A* from an AIUpdate module is path time too,
+	// not object-update time. Depth-guarded against the queue scope.
+	GXTrace::LogicPathScope gxPathScope;
 	if (!clientSafeQuickDoesPathExist(locomotorSet, from, rawTo)) {
 		return nullptr;
 	}
@@ -8774,6 +8783,7 @@ Int Pathfinder::checkPathCost(Object *obj, const LocomotorSet& locomotorSet, con
 Path *Pathfinder::findClosestPath( Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 																	Coord3D *rawTo, Bool blocked, Real pathCostMultiplier, Bool moveAllies)
 {
+	GXTrace::LogicPathScope gxPathScope;
 	//CRCDEBUG_LOG(("Pathfinder::findClosestPath()"));
 #ifdef DEBUG_LOGGING
 	Int startTimeMS = ::GetTickCount();

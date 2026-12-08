@@ -1373,6 +1373,38 @@ static void gxTraceEngineUpdatePhase(
 			s_hitches, s_worstMs, s_worstPhases[0], s_worstPhases[1], s_worstPhases[2], s_worstPhases[3],
 			s_worstPhases[4], s_worstPhases[5], s_gxCatchUpSteps);
 		s_gxCatchUpSteps = 0;
+
+		// GeneralsX @performance Android port 08/12/2026 Logic sub-buckets
+		// (see GXTrace.h): per-tick averages, per-bucket single-tick maxima,
+		// and the worst tick's own split, so a catastrophic tick names its
+		// subsystem. Ticks include catch-up steps, which logic= above does
+		// not time, so ticks can exceed frames in sped-up play.
+		{
+			const GXTrace::LogicWindow &lw = GXTrace::logicWindow();
+			if (lw.ticks > 0)
+			{
+				const double invTicks = 1.0 / (1000.0 * lw.ticks);
+				GX_PERF_TRACE("[GX-PERF-LOGIC] ticks=%d script=%.2fms ai=%.2fms path=%.2fms objects=%.2fms other=%.2fms maxScript=%.1fms maxAi=%.1fms maxPath=%.1fms maxObjects=%.1fms maxOther=%.1fms worstTick=%.1fms worst(script=%.1f ai=%.1f path=%.1f objects=%.1f other=%.1f)\n",
+					lw.ticks,
+					lw.sumUs[GXTrace::LOGIC_BUCKET_SCRIPT] * invTicks,
+					lw.sumUs[GXTrace::LOGIC_BUCKET_AI] * invTicks,
+					lw.sumUs[GXTrace::LOGIC_BUCKET_PATH] * invTicks,
+					lw.sumUs[GXTrace::LOGIC_BUCKET_OBJECTS] * invTicks,
+					lw.sumUs[GXTrace::LOGIC_BUCKET_OTHER] * invTicks,
+					lw.maxUs[GXTrace::LOGIC_BUCKET_SCRIPT] / 1000.0,
+					lw.maxUs[GXTrace::LOGIC_BUCKET_AI] / 1000.0,
+					lw.maxUs[GXTrace::LOGIC_BUCKET_PATH] / 1000.0,
+					lw.maxUs[GXTrace::LOGIC_BUCKET_OBJECTS] / 1000.0,
+					lw.maxUs[GXTrace::LOGIC_BUCKET_OTHER] / 1000.0,
+					lw.worstTickUs / 1000.0,
+					lw.worstUs[GXTrace::LOGIC_BUCKET_SCRIPT] / 1000.0,
+					lw.worstUs[GXTrace::LOGIC_BUCKET_AI] / 1000.0,
+					lw.worstUs[GXTrace::LOGIC_BUCKET_PATH] / 1000.0,
+					lw.worstUs[GXTrace::LOGIC_BUCKET_OBJECTS] / 1000.0,
+					lw.worstUs[GXTrace::LOGIC_BUCKET_OTHER] / 1000.0);
+			}
+			GXTrace::logicWindowClear();
+		}
 		s_prevAvgMs = (elapsedUs / 1000.0) / s_frames;
 		s_hitches = 0;
 		s_worstMs = 0.0;
