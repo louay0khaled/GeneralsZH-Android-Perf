@@ -366,6 +366,33 @@ namespace GXTrace
 		logicWindow() = LogicWindow();
 	}
 
+	// GeneralsX @performance Muse 08/12/2026 Pathfinding budget proof counters:
+	// searches started/completed/suspended, cells expanded, and zone-rebuild slice
+	// time per emission window, so a device log proves the per-tick bound holds
+	// (suspensions happening, no unbounded search). Timing/counts only, gated on
+	// isPerfEnabled() at the increment sites, nothing the simulation reads.
+	struct PathStats
+	{
+		long started = 0;
+		long completed = 0;
+		long suspended = 0;
+		long cells = 0;
+		double zoneUs = 0.0;
+		double zoneMaxUs = 0.0;
+		long zoneSwaps = 0;
+	};
+
+	inline PathStats &pathStats()
+	{
+		static PathStats stats;
+		return stats;
+	}
+
+	inline void pathStatsClear()
+	{
+		pathStats() = PathStats();
+	}
+
 	inline void logicTickBegin()
 	{
 		if (!isPerfEnabled())

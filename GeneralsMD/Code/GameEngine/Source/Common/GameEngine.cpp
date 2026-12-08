@@ -1405,6 +1405,17 @@ static void gxTraceEngineUpdatePhase(
 			}
 			GXTrace::logicWindowClear();
 		}
+		// GeneralsX @performance Muse 08/12/2026 Pathfinding budget proof (see
+		// GXTrace.h PathStats): searches started/completed/suspended and cells
+		// expanded this window, plus zone-rebuild slice time and swaps, so a
+		// device log proves the per-tick search bound holds.
+		{
+			const GXTrace::PathStats &ps = GXTrace::pathStats();
+			GX_PERF_TRACE("[GX-PATH] started=%ld completed=%ld suspended=%ld cells=%ld zoneMs=%.2f zoneMaxMs=%.2f zoneSwaps=%ld\n",
+				ps.started, ps.completed, ps.suspended, ps.cells,
+				ps.zoneUs / 1000.0, ps.zoneMaxUs / 1000.0, ps.zoneSwaps);
+			GXTrace::pathStatsClear();
+		}
 		s_prevAvgMs = (elapsedUs / 1000.0) / s_frames;
 		s_hitches = 0;
 		s_worstMs = 0.0;

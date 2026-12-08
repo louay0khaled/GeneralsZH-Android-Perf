@@ -1761,6 +1761,16 @@ Bool AIUpdateInterface::computePath( PathfindServicesInterface *pathServices, Co
 		}	else {
 			theNewPath = pathServices->findPath( getObject(), m_locomotorSet, getObject()->getPosition(),
 				destination);
+			// GeneralsX @performance Muse 08/12/2026 The queue's cells for this
+			// frame ran out inside the search (ported from Reforged v4.3.2,
+			// GPL-3.0-or-later): the unit is still waiting, still at the head of
+			// its line, and the search carries on from where it stopped next
+			// frame - so no fallback search and no failure handling here.
+			if (theNewPath == nullptr && TheAI->pathfinder()->isSearchSuspended( getObject()->getID() )) {
+				TheAI->pathfinder()->setIgnoreObstacleID( INVALID_ID );
+				m_waitingForPath = TRUE;
+				return FALSE;
+			}
 		}
 	}
 	if (theNewPath==nullptr && m_path==nullptr) {

@@ -28,6 +28,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "Common/GameType.h"
 #include "Common/GameMemory.h"
 #include "Common/Snapshot.h"
@@ -393,8 +395,15 @@ public:
 	Bool allocateInfo(const ICoord2D &pos);
 	void releaseInfo();
 	Bool hasInfo() const {return m_info!=nullptr;}
-	zoneStorageType getZone() const {return m_zone;}
-	void setZone(zoneStorageType zone) {m_zone = zone;}
+	zoneStorageType getZone() const {return s_zoneSlot ? m_zoneAlt : m_zone;}
+	void setZone(zoneStorageType zone) {if (s_zoneSlot) m_zoneAlt = zone; else m_zone = zone;}
+	// GeneralsX @performance Muse 08/12/2026 Dual zone slots (ported from Reforged
+	// v4.3.2, GPL-3.0-or-later): a zone rebuild writes the slot the game is not reading
+	// and flips s_zoneSlot when it swaps, so searches keep the old zones until then.
+	zoneStorageType getZoneIn(Int slot) const {return slot ? m_zoneAlt : m_zone;}
+	void setZoneIn(Int slot, zoneStorageType zone) {if (slot) m_zoneAlt = zone; else m_zone = zone;}
+	void clearZone() {m_zone = 0; m_zoneAlt = 0;}
+	static Int s_zoneSlot;		///< which of the two zone slots the game reads
 	void setGoalUnit(ObjectID unit, const ICoord2D &pos );
 	void setGoalAircraft(ObjectID unit, const ICoord2D &pos );
 	void setPosUnit(ObjectID unit, const ICoord2D &pos );
@@ -419,6 +428,7 @@ private:
 
 	zoneStorageType m_zone : 14;              ///< Zone. Each zone is a set of adjacent terrain type.  If from & to in the same zone, you can successfully pathfind.  If not,
 	                                          /// you still may be able to if you can cross multiple terrain types.
+	zoneStorageType m_zoneAlt : 14;           ///< The other zone slot: a rebuild in progress writes here (see s_zoneSlot).
 	UnsignedShort m_aircraftGoal : 1;         ///< This is an aircraft goal cell.
 	UnsignedShort m_pinched : 1;              ///< This cell is surrounded by obstacle cells.
 	UnsignedByte m_type : 4;                  ///< what type of cell terrain this is.
@@ -543,9 +553,7 @@ struct PathRequestRing
    players' with what is left. The cap counts requests started from both lines together.
    Server::hasBudget() says whether the frame has cells left, and Server::serve( ring )
    answers ring.front() and returns FALSE when that search stopped, which leaves the unit
-   at the head. Ported from Reforged v4.3.2; its stopped-search owner branch is kept for
-   fidelity but never taken here (this tree's searches do not suspend across frames, so
-   stoppedOwner is always INVALID_ID). Returns the requests started. */
+   at the head. Ported from Reforged v4.3.2. Returns the requests started. */
 template <class Server>
 Int Pathfinder_servePathQueues( PathRequestRing &human, PathRequestRing &computer, ObjectID stoppedOwner,
 	Int cap, Server &server )
@@ -580,6 +588,25 @@ Int Pathfinder_servePathQueues( PathRequestRing &human, PathRequestRing &compute
 #define PATHFIND_DEEP_QUEUE ((Int)(3 * LOGICFRAMES_PER_SECOND))
 #define PATHFIND_DEEP_STEP ((Int)(LOGICFRAMES_PER_SECOND))
 
+/* GeneralsX @performance Muse 08/12/2026 Past PATHFIND_DEEP_QUEUE waiting, every
+   PATHFIND_DEEP_STEP more lets a frame search perFrame more cells, up to
+   PATHFIND_DEEP_CELLS times perFrame (ported from Reforged v4.3.2, GPL-3.0-or-later,
+   where the cap is four; two here bounds one tick's search work to about twice
+   PATHFIND_CELLS_PER_FRAME expansions). A search that reaches the budget stops there
+   and holds the head of its line, so this is what drains a backlog of long searches.
+   A person's request behind a computer's stopped search gets the most at once.
+   Depth and line are game state every machine holds alike. */
+enum { PATHFIND_DEEP_CELLS = 2 };
+inline Int Pathfinder_queueCellBudget( Int perFrame, Int depth, Bool humanWaitsOnComputer )
+{
+	Int budget = perFrame;
+	if( depth > PATHFIND_DEEP_QUEUE )
+		budget += perFrame * ( ( depth - PATHFIND_DEEP_QUEUE ) / PATHFIND_DEEP_STEP );
+	if( humanWaitsOnComputer || budget > perFrame * PATHFIND_DEEP_CELLS )
+		budget = perFrame * PATHFIND_DEEP_CELLS;
+	return budget;
+}
+
 struct TCheckMovementInfo;
 
 /**
@@ -594,7 +621,7 @@ public:
 	ZoneBlock();
 	~ZoneBlock();  // not virtual, please don't override without making virtual.  jba.
 
-	void blockCalculateZones(	PathfindCell **map, PathfindLayer layers[], const IRegion2D &bounds);	///< Does zone calculations.
+	void blockCalculateZones(	PathfindCell **map, PathfindLayer layers[], const IRegion2D &bounds, Int slot);	///< Does zone calculations, reading the cells' zones in slot.
 	zoneStorageType getEffectiveZone(LocomotorSurfaceTypeMask acceptableSurfaces, Bool crusher, zoneStorageType zone) const;
 
 	void clearMarkedPassable() {m_markedPassable = false;}
@@ -649,6 +676,15 @@ public:
 	void markZonesDirty() ; ///< Called when the zones need to be recalculated.
 	void updateZonesForModify( PathfindCell **map,  PathfindLayer layers[], const IRegion2D &structureBounds, const IRegion2D &globalBounds ) ; ///< Called to recalculate an area when a structure has been removed.
 	void calculateZones(	PathfindCell **map, PathfindLayer layers[], const IRegion2D &bounds);	///< Does zone calculations.
+	// GeneralsX @performance Muse 08/12/2026 The same zone pass spread over several
+	// ticks (ported from Reforged v4.3.2, GPL-3.0-or-later): beginRebuild takes the map,
+	// stepRebuild does about cellBudget cells of work and returns TRUE on the tick the
+	// new zones swap in. The budget counts cells, so every machine swaps on the same
+	// tick. Until the swap, every query reads the zones from before the pass began.
+	enum { REBUILD_CELLS_PER_FRAME = 4 * 65536 };	///< four passes over 65536 cells: a 256x256 map in one tick
+	void beginRebuild( PathfindCell **map, PathfindLayer layers[], const IRegion2D &bounds );
+	Bool stepRebuild( Int cellBudget );
+	Bool isRebuilding( void ) const { return m_build.phase != BUILD_IDLE; }
 	zoneStorageType getEffectiveZone(LocomotorSurfaceTypeMask acceptableSurfaces, Bool crusher, zoneStorageType zone) const;
 	zoneStorageType getEffectiveTerrainZone(zoneStorageType zone) const;
 
@@ -672,15 +708,58 @@ private:
 	void allocateZones();
 	void freeZones();
 	void freeBlocks();
+	void allocateBuildZones();
+	void freeBuildZones();
+
+	enum BuildPhase { BUILD_IDLE, BUILD_RAW, BUILD_COLLAPSE, BUILD_BLOCKS, BUILD_HIERARCHY };
+	Int rawZonesForBlockColumn( Int xBlock );	///< returns the cells it did
+	void collapseRawZones( void );
+	void hierarchyForColumn( Int x );
+	void finishRebuild( void );
+
+	/* Everything the pass in progress writes, apart from the cells' other zone slot: its
+		own tables and zone blocks, swapped with the ones in use when it is done. Never
+		saved: a loaded game recomputes zones from the classified map. */
+	struct Rebuild
+	{
+		BuildPhase phase;
+		Int slot;					///< the cells' zone slot it writes
+		PathfindCell **map;
+		PathfindLayer *layers;
+		IRegion2D bounds;
+		Int xCount, yCount;			///< zone blocks across and down
+		Int cursor;					///< the block column or cell column next in this phase
+		UnsignedInt maxZone;
+		UnsignedInt zonesAllocated;
+		zoneStorageType *groundCliffZones;
+		zoneStorageType *groundWaterZones;
+		zoneStorageType *groundRubbleZones;
+		zoneStorageType *terrainZones;
+		zoneStorageType *crusherZones;
+		zoneStorageType *hierarchicalZones;
+		ZoneBlock *blockOfZoneBlocks;
+		ZoneBlock **zoneBlocks;
+		Int layerZone[ LAYER_LAST + 1 ];
+		std::vector<zoneStorageType> equivalency;	///< the raw zones' union-find
+		std::vector<Int> collapsed;					///< raw zone to collapsed zone
+		/* Structures that went up or came down while the pass ran. Their cells hold zone 0
+			in both slots, which the rest of the pass steps round, and the swap fills them
+			the way it fills them today, with updateZonesForModify. Past MAX_CHANGED the
+			last box grows to hold them. */
+		enum { MAX_CHANGED = 32 };
+		IRegion2D changed[ MAX_CHANGED ];
+		Int numChanged;
+	};
+	Rebuild m_build;
 
 private:
 	ZoneBlock			*m_blockOfZoneBlocks;			///< Zone blocks - Info for hierarchical pathfinding at a "blocky" level.
 	ZoneBlock			**m_zoneBlocks;						///< Zone blocks as a matrix - contains matrix indexing into the map.
 	ICoord2D			m_zoneBlockExtent;				///< Zone block extents. Not the same scale as the pathfind extents.
 
-	UnsignedShort m_maxZone;								///< Max zone used.
+	UnsignedInt m_maxZone;								///< Max zone used. Wider than a zone: allocateZones doubles m_zonesAllocated past it.
 	UnsignedInt		m_nextFrameToCalculateZones;		///< When should I recalculate, next?.
-	UnsignedShort m_zonesAllocated;
+	UnsignedInt m_zonesAllocated;
 	zoneStorageType *m_groundCliffZones;
 	zoneStorageType *m_groundWaterZones;
 	zoneStorageType *m_groundRubbleZones;
@@ -873,6 +952,17 @@ public:
 
 protected:
 	virtual Path *internalFindPath( Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from, const Coord3D *to);	///< Find a short, valid path between given locations
+	// GeneralsX @performance Muse 08/12/2026 Resumable main search (ported from
+	// Reforged v4.3.2, GPL-3.0-or-later): continueFindPath is internalFindPath's A*
+	// loop from wherever it last stopped; closeSearch ends it and returns its lists;
+	// dropSuspendedSearch discards a stopped search nobody will claim;
+	// settleSuspendedSearch finishes one now (past the budget) because another
+	// search is about to use the lists, keeping the answer for its unit's next turn.
+	Path *continueFindPath( Object *obj, const LocomotorSet& locomotorSet, Bool mayStop );
+	void closeSearch( void );
+	void dropSuspendedSearch( void );
+	void settleSuspendedSearch( void );
+	Bool isSearchSuspended( ObjectID id ) const { return id != INVALID_ID && m_search.owner == id && !m_search.done; }
 	Path *findHierarchicalPath( Bool isHuman, const LocomotorSet& locomotorSet, const Coord3D *from, const Coord3D *to, Bool crusher);
 	Path *findClosestHierarchicalPath( Bool isHuman, const LocomotorSet& locomotorSet, const Coord3D *from, const Coord3D *to, Bool crusher);
 	Path *internal_findHierarchicalPath( Bool isHuman, const LocomotorSurfaceTypeMask locomotorSurface, const Coord3D *from, const Coord3D *to, Bool crusher, Bool closestOK);
@@ -1006,6 +1096,34 @@ private:
 	PathRequestRing	m_humanQueue;
 	PathRequestRing	m_computerQueue;
 	Int						m_cumulativeCellsAllocated;
+	Int						m_queueCellBudget;		///< this tick's cells for the queue (Pathfinder_queueCellBudget), set each tick, never saved
+
+	/* The main cell search's state, kept here rather than on the stack so a search that
+		runs out of the queue's cells for the tick can stop and carry on from the same
+		cell next tick. At most one is ever stopped: it belongs to the unit at the head
+		of its line, which keeps that place until the search ends, so requests are still
+		answered in the order they came. Its cells stay on m_openList and m_closedList,
+		so any other search first settles it and keeps the answer for the unit's next
+		turn. Never saved: a loaded game starts that unit's search over. */
+	struct ResumableSearch
+	{
+		ObjectID owner;					///< the unit a stopped search belongs to, INVALID_ID when none
+		Bool done;						///< another search finished it, and result is the answer
+		Bool claimed;					///< the owner's turn in the queue carried it on or took the answer
+		Path *result;
+		Coord3D from, rawTo, to;
+		PathfindCell *goalCell, *parentCell, *closestCell;
+		Real closestDistanceSqr;
+		ICoord2D startCellNdx, goalCellNdx;
+		Int radius;
+		Bool centerInCell, isHuman;
+		Int cellCount;					///< cells taken so far, all ticks together
+		Int credited;					///< of those, already charged to earlier ticks' budgets
+		Bool isTunneling;
+		ObjectID ignoreObstacleID;
+	};
+	ResumableSearch m_search;
+	ObjectID		m_queueOwnerID;		///< the unit whose turn in the queue is running, INVALID_ID outside it
 
 #if RTS_ZEROHOUR && RETAIL_COMPATIBLE_CRC
 public:
