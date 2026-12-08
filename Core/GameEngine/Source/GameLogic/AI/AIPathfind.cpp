@@ -7181,6 +7181,13 @@ Path *Pathfinder::continueFindPath( Object *obj, const LocomotorSet& locomotorSe
 			dropSuspendedSearch();
 			return nullptr;
 		}
+		// GeneralsX @bugfix Muse 08/12/2026 Resume guard: if the lists were
+		// disturbed while this search slept, the head cell lost its info;
+		// drop the search (the unit re-requests) instead of crashing.
+		if (!m_openList.empty() && !m_openList.getHead()->hasInfo()) {
+			dropSuspendedSearch();
+			return nullptr;
+		}
 	}
 	const Coord3D *from = &s.from;
 	const Coord3D *to = &s.to;
@@ -7694,6 +7701,10 @@ struct GroundCellsStruct
 Path *Pathfinder::findGroundPath( const Coord3D *from,
 													 const Coord3D *rawTo, Int pathDiameter, Bool crusher)
 {
+	// GeneralsX @bugfix Muse 08/12/2026 Shared-list search: settle a
+	// suspended main search first, or its lists are orphaned and the
+	// resume crashes (device crash on run35, examineNeighboringCells).
+	settleSuspendedSearch();
 	//CRCDEBUG_LOG(("Pathfinder::findGroundPath()"));
 #ifdef DEBUG_LOGGING
 	Int startTimeMS = ::GetTickCount();
@@ -8221,6 +8232,10 @@ Path *Pathfinder::findClosestHierarchicalPath( Bool isHuman, const LocomotorSet&
 Path *Pathfinder::internal_findHierarchicalPath( Bool isHuman, const LocomotorSurfaceTypeMask locomotorSurface, const Coord3D *from,
 													 const Coord3D *rawTo, Bool crusher, Bool closestOK)
 {
+	// GeneralsX @bugfix Muse 08/12/2026 Shared-list search: settle a
+	// suspended main search first, or its lists are orphaned and the
+	// resume crashes (device crash on run35, examineNeighboringCells).
+	settleSuspendedSearch();
 	//CRCDEBUG_LOG(("Pathfinder::findGroundPath()"));
 #ifdef DEBUG_LOGGING
 	Int startTimeMS = ::GetTickCount();
@@ -9077,6 +9092,9 @@ void Pathfinder::tightenPath(Object *obj, const LocomotorSet& locomotorSet, Coor
 Int Pathfinder::checkPathCost(Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 		const Coord3D *rawTo)
 {
+	// GeneralsX @bugfix Muse 08/12/2026 Shared-list search: settle a
+	// suspended main search first (see findGroundPath).
+	settleSuspendedSearch();
 	//CRCDEBUG_LOG(("Pathfinder::checkPathCost()"));
 	if (m_isMapReady == false) return 0;
 	enum {MAX_COST = 0x7fff0000};
@@ -10959,6 +10977,10 @@ if (g_UT_startTiming) return false;
 Path *Pathfinder::getMoveAwayFromPath(Object* obj, Object *otherObj,
 											Path *pathToAvoid, Object *otherObj2, Path *pathToAvoid2)
 {
+	// GeneralsX @bugfix Muse 08/12/2026 Shared-list search: settle a
+	// suspended main search first, or its lists are orphaned and the
+	// resume crashes (device crash on run35, examineNeighboringCells).
+	settleSuspendedSearch();
 	if (!m_isMapReady)
 		return nullptr; // Should always be ok.
 
