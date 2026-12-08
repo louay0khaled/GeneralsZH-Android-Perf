@@ -491,7 +491,94 @@ private:
 #define PATHFIND_CELL_SIZE		10
 #define PATHFIND_CELL_SIZE_F	10.0f
 
-enum { PATHFIND_QUEUE_LEN=512};
+// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2 (GPL-3.0-or-later): one
+// slot per object that can ask (queueForPath refuses a second), so this has to outnumber
+// everything that paths at once. Retail 512 was under the lobby's 840-unit limit.
+enum { PATHFIND_QUEUE_LEN=2048};
+
+/* One line of units waiting for a path. The pathfinder keeps two, human players' units and
+   computer players', so that a person's order is never answered after a computer army's
+   hundreds of repaths (Pathfinder_servePathQueues). Ported from Reforged v4.3.2; its
+   per-slot queuedFrame wait statistics are not carried (nothing in this tree reads them). */
+struct PathRequestRing
+{
+	ObjectID ids[ PATHFIND_QUEUE_LEN ];
+	Int head;  ///< the next one to answer
+	Int tail;  ///< the first free slot
+
+	void clear( void )
+	{
+		for( Int i = 0; i < PATHFIND_QUEUE_LEN; ++i )
+			ids[ i ] = INVALID_ID;
+		head = tail = 0;
+	}
+	Int depth( void ) const { return ( tail - head + PATHFIND_QUEUE_LEN ) % PATHFIND_QUEUE_LEN; }
+	Bool isEmpty( void ) const { return head == tail; }
+	ObjectID front( void ) const { return ids[ head ]; }
+	Bool contains( ObjectID id ) const
+	{
+		for( Int slot = head; slot != tail; slot = ( slot + 1 ) % PATHFIND_QUEUE_LEN )
+			if( ids[ slot ] == id )
+				return TRUE;
+		return FALSE;
+	}
+	/// FALSE when full: one slot always stays empty, so that head == tail means empty
+	Bool push( ObjectID id )
+	{
+		const Int next = ( tail + 1 ) % PATHFIND_QUEUE_LEN;
+		if( next == head )
+			return FALSE;
+		ids[ tail ] = id;
+		tail = next;
+		return TRUE;
+	}
+	void pop( void )
+	{
+		ids[ head ] = INVALID_ID;
+		head = ( head + 1 ) % PATHFIND_QUEUE_LEN;
+	}
+};
+
+/* The order one frame answers path requests in: human players' units first, then computer
+   players' with what is left. The cap counts requests started from both lines together.
+   Server::hasBudget() says whether the frame has cells left, and Server::serve( ring )
+   answers ring.front() and returns FALSE when that search stopped, which leaves the unit
+   at the head. Ported from Reforged v4.3.2; its stopped-search owner branch is kept for
+   fidelity but never taken here (this tree's searches do not suspend across frames, so
+   stoppedOwner is always INVALID_ID). Returns the requests started. */
+template <class Server>
+Int Pathfinder_servePathQueues( PathRequestRing &human, PathRequestRing &computer, ObjectID stoppedOwner,
+	Int cap, Server &server )
+{
+	Int started = 0;
+	if( stoppedOwner != INVALID_ID && !computer.isEmpty() && computer.front() == stoppedOwner )
+	{
+		if( cap <= 0 || !server.hasBudget() )
+			return 0;
+		++started;
+		if( !server.serve( computer ) )
+			return started;
+		computer.pop();
+	}
+	while( started < cap && server.hasBudget() )
+	{
+		PathRequestRing &ring = human.isEmpty() ? computer : human;
+		if( ring.isEmpty() )
+			break;
+		++started;
+		if( !server.serve( ring ) )
+			break;
+		ring.pop();
+	}
+	return started;
+}
+
+/* Past PATHFIND_DEEP_QUEUE waiting, a second of draining at three a frame, every
+   PATHFIND_DEEP_STEP more lets a frame start one more request (processPathfindQueue), up to
+   six. Reforged scales these by its dynamic game-speed tick rate; this tree has no such
+   rate, so the compile-time logic rate stands in (90/30 at 30Hz, 180/60 at 60Hz). */
+#define PATHFIND_DEEP_QUEUE ((Int)(3 * LOGICFRAMES_PER_SECOND))
+#define PATHFIND_DEEP_STEP ((Int)(LOGICFRAMES_PER_SECOND))
 
 struct TCheckMovementInfo;
 
@@ -679,6 +766,8 @@ public:
 
 	Bool queueForPath(ObjectID id);	 ///< The object wants to request a pathfind, so put it on the list to process.
 	void processPathfindQueue(); ///< Process some or all of the queued pathfinds.
+	struct QueueServer; ///< processPathfindQueue's side of Pathfinder_servePathQueues
+	Bool serveQueuedRequest( PathRequestRing &ring ); ///< Answer ring.front(); FALSE leaves it at the head.
 	void forceMapRecalculation();	///< Force pathfind map recomputation. If region is given, only that area is recomputed
 
 	/** Returns an aircraft path to the goal.  */
@@ -912,10 +1001,10 @@ private:
 	Int						m_moveAlliesDepth;
 
 
-	// Pathfind queue
-	ObjectID			m_queuedPathfindRequests[PATHFIND_QUEUE_LEN];
-	Int						m_queuePRHead;
-	Int						m_queuePRTail;
+	// Pathfind queue, in two lines: human players' units are answered first
+	// (Pathfinder_servePathQueues). Ported from Reforged v4.3.2.
+	PathRequestRing	m_humanQueue;
+	PathRequestRing	m_computerQueue;
 	Int						m_cumulativeCellsAllocated;
 
 #if RTS_ZEROHOUR && RETAIL_COMPATIBLE_CRC

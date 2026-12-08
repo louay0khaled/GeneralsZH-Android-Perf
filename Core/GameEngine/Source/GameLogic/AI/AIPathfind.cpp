@@ -117,8 +117,17 @@ constexpr const UnsignedInt MAX_CELL_COUNT = 500;
 constexpr const UnsignedInt MAX_ADJUSTMENT_CELL_COUNT = 400;
 constexpr const UnsignedInt MAX_SAFE_PATH_CELL_COUNT = 2000;
 
-constexpr const UnsignedInt PATHFIND_CELLS_PER_FRAME = 5000; // Number of cells we will search pathfinding per frame.
-constexpr const UnsignedInt CELL_INFOS_TO_ALLOCATE = 30000;
+// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2 (GPL-3.0-or-later):
+// the 5000-cell budget was fitted at 30 logic frames a second; logic running faster than
+// retail divides it by the ratio, so the queue searches the same 150,000 cells a second
+// and a shorter frame spends proportionally less time. 30Hz: 5000; 60Hz: 2500.
+constexpr const UnsignedInt LOGICFRAMES_PER_RETAIL_FRAME = LOGICFRAMES_PER_SECOND / 30;
+constexpr const UnsignedInt PATHFIND_CELLS_PER_FRAME = 5000 / LOGICFRAMES_PER_RETAIL_FRAME; // Number of cells we will search pathfinding per frame.
+// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2: A* open+closed sets
+// draw from this pool; running dry aborts the search after burning the time. Retail 30000
+// was sized for 2003 memory - a long detour around a mountain on a large map can need
+// more. 48 bytes each, so this is ~7 MB.
+constexpr const UnsignedInt CELL_INFOS_TO_ALLOCATE = 150000;
 
 //-----------------------------------------------------------------------------------
 PathNode::PathNode() :
@@ -784,6 +793,36 @@ void Path::computePointOnPath(
 		m_cpopCountdown--;
 		CRCDEBUG_LOG(("Path::computePointOnPath() end because we're really close"));
 		return;
+	}
+
+	// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2 (GPL-3.0-or-later):
+	// a unit that is driving, not standing, used to miss the cache above every frame and
+	// pay for the whole answer again - in a 530-unit battle that was the single most
+	// expensive thing in the game. The steering point is a node well ahead of the unit,
+	// and half a cell of driving does not move it, so the answer is kept until the unit
+	// has covered that much ground. Near the end of the route, or once the point is close
+	// enough to be driven past, it is worked out every frame as before, so arrival and
+	// corners are exactly what they were. (Reforged also decrements bendDist here; this
+	// tree's ClosestPointOnPathInfo has no bend fields, so there is nothing to adjust.)
+	if (m_cpopValid && m_cpopCountdown>0)
+	{
+		const Real CPOP_REUSE_DRIVEN = PATHFIND_CELL_SIZE_F * 0.5f;
+		const Real CPOP_REUSE_MIN_AHEAD = PATHFIND_CELL_SIZE_F * 2.0f;
+		const Real CPOP_REUSE_MIN_REMAINING = PATHFIND_CELL_SIZE_F * 4.0f;
+		const Real drivenX = pos.x - m_cpopIn.x;
+		const Real drivenY = pos.y - m_cpopIn.y;
+		const Real drivenSqr = drivenX*drivenX + drivenY*drivenY;
+		const Real aheadX = m_cpopOut.posOnPath.x - pos.x;
+		const Real aheadY = m_cpopOut.posOnPath.y - pos.y;
+		if (drivenSqr < sqr(CPOP_REUSE_DRIVEN)
+			&& aheadX*aheadX + aheadY*aheadY > sqr(CPOP_REUSE_MIN_AHEAD)
+			&& m_cpopOut.distAlongPath > CPOP_REUSE_MIN_REMAINING)
+		{
+			out = m_cpopOut;
+			out.distAlongPath -= (Real)sqrt(drivenSqr);
+			m_cpopCountdown--;
+			return;
+		}
 	}
 	m_cpopCountdown = MAX_CPOP;
 
@@ -4115,11 +4154,8 @@ void Pathfinder::reset()
 
 	m_frameToShowObstacles = 0;
 
-	for (m_queuePRHead=0; m_queuePRHead<PATHFIND_QUEUE_LEN; m_queuePRHead++) {
-		m_queuedPathfindRequests[m_queuePRHead] = INVALID_ID;
-	}
-	m_queuePRHead = 0;
-	m_queuePRTail = 0;
+	m_humanQueue.clear();
+	m_computerQueue.clear();
 
 	m_numWallPieces = 0;
 	for (i=0; i<MAX_WALL_PIECES; ++i)
@@ -5846,6 +5882,15 @@ Bool Pathfinder::adjustToPossibleDestination(Object *obj, const LocomotorSet& lo
 }
 
 
+/// which line a request waits in: a human player's unit is answered before any computer
+/// player's. The player type is game setup, the same on every machine and in the replay.
+/// Ported from Reforged v4.3.2 (GPL-3.0-or-later).
+static Bool pathRequestIsHuman( const Object *obj )
+{
+	const Player *player = obj ? obj->getControllingPlayer() : nullptr;
+	return player != nullptr && player->getPlayerType() == PLAYER_HUMAN;
+}
+
 /**
  * Queues an object to do a pathfind.
  * It will call the object's ai update->doPathfind() during processPathfindQueue().
@@ -5866,28 +5911,18 @@ Bool Pathfinder::queueForPath(ObjectID id)
 #endif
 
 	/* Check & see if we are already queued. */
-	Int slot = m_queuePRHead;
-	while (slot != m_queuePRTail) {
-		if (m_queuedPathfindRequests[slot] == id) {
-			return true;
-		}
-		slot++;
-		if (slot >= PATHFIND_QUEUE_LEN) {
-			slot = 0;
-		}
+	if (m_humanQueue.contains(id) || m_computerQueue.contains(id)) {
+		return true;
 	}
 
-	// Tail is the first available slot.
-	Int nextSlot = m_queuePRTail+1;
-	if (nextSlot >= PATHFIND_QUEUE_LEN) {
-		nextSlot = 0;
-	}
-	if (nextSlot==m_queuePRHead) {
-		DEBUG_CRASH(("Ran out of pathfind queue slots."));
+	// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2: the request waits
+	// in its player's line; a full line turns the unit away to ask again shortly instead
+	// of crashing (2048 slots make that a backstop, not a path).
+	PathRequestRing &ring = pathRequestIsHuman( TheGameLogic->findObjectByID( id ) ) ? m_humanQueue : m_computerQueue;
+	if (!ring.push( id )) {
+		DEBUG_LOG(("PATHFIND QUEUE FULL: object %d asks again shortly", id));
 		return false;
 	}
-	m_queuedPathfindRequests[m_queuePRTail] = id;
-	m_queuePRTail = nextSlot;
 	return true;
 }
 
@@ -6078,6 +6113,38 @@ Path *Pathfinder::getAircraftPath( const Object *obj, const Coord3D *to )
 /**
  * Process some path requests in the pathfind queue.
  */
+struct Pathfinder::QueueServer
+{
+	Pathfinder *pathfinder;
+	Int served;
+	Bool hasBudget( void ) const { return pathfinder->m_cumulativeCellsAllocated < (Int)PATHFIND_CELLS_PER_FRAME; }
+	Bool serve( PathRequestRing &ring )
+	{
+		const Bool done = pathfinder->serveQueuedRequest( ring );
+		if( done )
+			++served;
+		return done;
+	}
+};
+
+/** One unit's turn in the queue: the unit at the head of ring asks for its path. Searches
+ * in this tree run to completion inside doPathfind, so this always returns TRUE and the
+ * unit leaves the head; the FALSE path exists for Pathfinder_servePathQueues' contract.
+ * Ported from Reforged v4.3.2 (GPL-3.0-or-later), minus its suspended-search handling. */
+Bool Pathfinder::serveQueuedRequest( PathRequestRing &ring )
+{
+	const ObjectID id = ring.front();
+	Object *obj = TheGameLogic->findObjectByID(id);
+	ring.ids[ring.head] = INVALID_ID;
+	if (obj) {
+		AIUpdateInterface *ai = obj->getAIUpdateInterface();
+		if (ai) {
+			ai->doPathfind(this);
+		}
+	}
+	return TRUE;
+}
+
 //DECLARE_PERF_TIMER(processPathfindQueue)
 void Pathfinder::processPathfindQueue()
 {
@@ -6117,23 +6184,30 @@ void Pathfinder::processPathfindQueue()
 	m_logicalExtent = bounds;
 
 	m_cumulativeCellsAllocated = 0;	// Number of pathfind cells examined.
-	Int pathsFound = 0;
-	while (m_cumulativeCellsAllocated < PATHFIND_CELLS_PER_FRAME &&
-		m_queuePRTail!=m_queuePRHead) {
-		Object *obj = TheGameLogic->findObjectByID(m_queuedPathfindRequests[m_queuePRHead]);
-		m_queuedPathfindRequests[m_queuePRHead] = INVALID_ID;
-		if (obj) {
-			AIUpdateInterface *ai = obj->getAIUpdateInterface();
-			if (ai) {
-				ai->doPathfind(this);
-				pathsFound++;
-			}
-		}
-		m_queuePRHead = m_queuePRHead+1;
-		if (m_queuePRHead >= PATHFIND_QUEUE_LEN) {
-			m_queuePRHead = 0;
-		}
-	}
+	// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2 (GPL-3.0-or-later):
+	// the cell budget bounds how much searching a frame does and says nothing about how
+	// many requests it starts, which is where the bursts come from. Three requests a
+	// frame, fitted: faster and drives better than no cap (mean logic frame 1.37ms to
+	// 1.24, blocked unit-frames 7,673 to 7,191 a match); two is a shade faster still and
+	// the movement gives way. Past PATHFIND_DEEP_QUEUE waiting the cap rises by one per
+	// PATHFIND_DEEP_STEP more, to six at most, and the cell budget still bounds the
+	// frame. Kept at three when logic runs at twice the retail rate: the cap clips a
+	// burst within a frame, which a frame half as long needs no less. (Reforged also
+	// grows the cell budget itself when the queue is deep; not ported - the 5000-cell
+	// budget, tick-scaled above, stays the inner limit here.)
+	enum { PATHFIND_REQUESTS_PER_FRAME = 3, PATHFIND_REQUESTS_PER_FRAME_DEEP = 6 };
+	Int requestCap = PATHFIND_REQUESTS_PER_FRAME;
+	const Int depth = m_humanQueue.depth() + m_computerQueue.depth();
+	if (depth > PATHFIND_DEEP_QUEUE)
+		requestCap += (depth - PATHFIND_DEEP_QUEUE) / PATHFIND_DEEP_STEP;
+	if (requestCap > PATHFIND_REQUESTS_PER_FRAME_DEEP)
+		requestCap = PATHFIND_REQUESTS_PER_FRAME_DEEP;
+
+	QueueServer server;
+	server.pathfinder = this;
+	server.served = 0;
+	Pathfinder_servePathQueues( m_humanQueue, m_computerQueue, INVALID_ID, requestCap, server );
+	Int pathsFound = server.served;
 	if (pathsFound > 0) {
 		PROFILER_PLOT("PathfindCells", (double)m_cumulativeCellsAllocated);
 		PROFILER_PLOT("PathfindPaths", (double)pathsFound);
@@ -11378,12 +11452,20 @@ void Pathfinder::crc( Xfer *xfer )
 	xfer->xferUser(&m_ignoreObstacleID, sizeof(ObjectID));
 	CRCDEBUG_LOG(("m_ignoreObstacleID: %8.8X", ((XferCRC *)xfer)->getCRC()));
 
-	xfer->xferUser(m_queuedPathfindRequests, sizeof(ObjectID)*PATHFIND_QUEUE_LEN);
-	CRCDEBUG_LOG(("m_queuedPathfindRequests: %8.8X", ((XferCRC *)xfer)->getCRC()));
-	xfer->xferInt(&m_queuePRHead);
-	CRCDEBUG_LOG(("m_queuePRHead: %8.8X", ((XferCRC *)xfer)->getCRC()));
-	xfer->xferInt(&m_queuePRTail);
-	CRCDEBUG_LOG(("m_queuePRTail: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	// GeneralsX @performance Muse 08/12/2026 Two request lines (Reforged v4.3.2 port):
+	// both rings are sim state and CRC'd in serve order, human line first.
+	xfer->xferUser(m_humanQueue.ids, sizeof(ObjectID)*PATHFIND_QUEUE_LEN);
+	CRCDEBUG_LOG(("m_humanQueue.ids: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	xfer->xferInt(&m_humanQueue.head);
+	CRCDEBUG_LOG(("m_humanQueue.head: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	xfer->xferInt(&m_humanQueue.tail);
+	CRCDEBUG_LOG(("m_humanQueue.tail: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	xfer->xferUser(m_computerQueue.ids, sizeof(ObjectID)*PATHFIND_QUEUE_LEN);
+	CRCDEBUG_LOG(("m_computerQueue.ids: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	xfer->xferInt(&m_computerQueue.head);
+	CRCDEBUG_LOG(("m_computerQueue.head: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	xfer->xferInt(&m_computerQueue.tail);
+	CRCDEBUG_LOG(("m_computerQueue.tail: %8.8X", ((XferCRC *)xfer)->getCRC()));
 
 	xfer->xferInt(&m_numWallPieces);
 	CRCDEBUG_LOG(("m_numWallPieces: %8.8X", ((XferCRC *)xfer)->getCRC()));
