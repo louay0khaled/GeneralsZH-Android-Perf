@@ -845,6 +845,9 @@ public:
 
 	Bool queueForPath(ObjectID id);	 ///< The object wants to request a pathfind, so put it on the list to process.
 	void processPathfindQueue(); ///< Process some or all of the queued pathfinds.
+	// GeneralsX @performance Muse 08/12/2026 Public query for AIUpdate: TRUE
+	// while this unit's stopped search is resumable (see m_search below).
+	Bool isSearchSuspended( ObjectID id ) const { return id != INVALID_ID && m_search.owner == id && !m_search.done; }
 	struct QueueServer; ///< processPathfindQueue's side of Pathfinder_servePathQueues
 	Bool serveQueuedRequest( PathRequestRing &ring ); ///< Answer ring.front(); FALSE leaves it at the head.
 	void forceMapRecalculation();	///< Force pathfind map recomputation. If region is given, only that area is recomputed
@@ -962,7 +965,6 @@ protected:
 	void closeSearch( void );
 	void dropSuspendedSearch( void );
 	void settleSuspendedSearch( void );
-	Bool isSearchSuspended( ObjectID id ) const { return id != INVALID_ID && m_search.owner == id && !m_search.done; }
 	Path *findHierarchicalPath( Bool isHuman, const LocomotorSet& locomotorSet, const Coord3D *from, const Coord3D *to, Bool crusher);
 	Path *findClosestHierarchicalPath( Bool isHuman, const LocomotorSet& locomotorSet, const Coord3D *from, const Coord3D *to, Bool crusher);
 	Path *internal_findHierarchicalPath( Bool isHuman, const LocomotorSurfaceTypeMask locomotorSurface, const Coord3D *from, const Coord3D *to, Bool crusher, Bool closestOK);

@@ -6458,7 +6458,7 @@ void Pathfinder::processPathfindQueue()
 	// the backlog (Pathfinder_queueCellBudget, capped at twice the base), and the
 	// owner of a stopped search is served its continuation before new requests.
 	const ObjectID stoppedOwner = m_search.done ? INVALID_ID : m_search.owner;
-	const Bool humanWaitsOnComputer = stoppedOwner != INVALID_ID && !m_humanQueue.empty()
+	const Bool humanWaitsOnComputer = stoppedOwner != INVALID_ID && !m_humanQueue.isEmpty()
 		&& m_computerQueue.front() == stoppedOwner;
 	m_queueCellBudget = Pathfinder_queueCellBudget(PATHFIND_CELLS_PER_FRAME, depth, humanWaitsOnComputer);
 	Pathfinder_servePathQueues( m_humanQueue, m_computerQueue, stoppedOwner, requestCap, server );
@@ -7148,7 +7148,7 @@ void Pathfinder::settleSuspendedSearch( void )
 	Object *obj = TheGameLogic->findObjectByID(m_search.owner);
 	AIUpdateInterface *ai = obj ? obj->getAIUpdateInterface() : nullptr;
 	const Coord3D *want = ai ? ai->friend_getRequestedDestination() : nullptr;
-	if (!ai || !ai->isWaitingForPath() || m_search.owner == m_queueOwnerID
+	if (!ai || !want || !ai->isWaitingForPath() || m_search.owner == m_queueOwnerID
 		|| want->x != m_search.rawTo.x || want->y != m_search.rawTo.y || want->z != m_search.rawTo.z) {
 		dropSuspendedSearch();
 		return;

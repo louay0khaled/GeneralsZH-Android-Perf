@@ -453,6 +453,10 @@ public:
 	void requestSafePath( ObjectID repulsor1 );	///< computes path to attack the current target, returns false if no path
 
 	Bool isWaitingForPath() const {return m_waitingForPath;}
+	// GeneralsX @performance Muse 08/12/2026 Interface accessor so the
+	// pathfinder can validate a suspended search's destination without the
+	// concrete AIUpdate type; AIUpdate overrides with the real destination.
+	virtual const Coord3D *friend_getRequestedDestination() const { return nullptr; }
 	Bool isAttackPath() const {return m_isAttackPath;} ///< True if we have a path to an attack location.
 	void cancelPath(); ///< Called if we no longer need the path.
 	Path* getPath() { return m_path; }				///< return the agent's current path
@@ -636,7 +640,7 @@ public:
 	// this is intended for use ONLY by AIFollowPathState.
 	void friend_setCurrentGoalPathIndex( Int index ) { m_nextGoalPathIndex = index; }
 #ifdef DEBUG_LOGGING
-	inline const Coord3D *friend_getRequestedDestination() const { return &m_requestedDestination; }
+	inline const Coord3D *friend_getRequestedDestination() const override { return &m_requestedDestination; }
 	inline const Coord3D *friend_getRequestedDestination2() const { return &m_requestedDestination2; }
 #endif
 
