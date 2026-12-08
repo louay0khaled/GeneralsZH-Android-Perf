@@ -425,6 +425,29 @@ jobs:
             echo "::warning::libmain.so yielded only ${SYMS} symbols -- crash logs from this build will not symbolize."
           fi
           gzip -9 "$OUT"
+          # GeneralsX @bugfix Android CI 08/12/2026 Same treatment for the
+          # 60 Hz engine: its symbol table is collected here, before the
+          # strip step below removes its debug sections, so 60 Hz crash
+          # logs symbolize exactly like 30 Hz ones.
+          LIB60="build/dual-hz/libmain60.so"
+          if [ -f "$LIB60" ]; then
+            OUT60="symbols/libmain60-run${{ github.run_number }}.symbols.txt"
+            BUILD_ID60="$(readelf -n "$LIB60" 2>/dev/null | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p' | head -1)"
+            {
+              echo "# libmain60.so symbols -- run ${{ github.run_number }}, commit ${{ github.sha }}"
+              echo "# Match this BuildID against the tombstone's before trusting any address."
+              echo "# BuildID: ${BUILD_ID60:-UNKNOWN}"
+              "$TOOLS/llvm-readelf" --notes --program-headers "$LIB60"
+              echo "# --- defined symbols: address size type name ---"
+              "$TOOLS/llvm-nm" --defined-only --numeric-sort --print-size --demangle "$LIB60"
+            } > "$OUT60"
+            SYMS60=$("$TOOLS/llvm-nm" --defined-only "$LIB60" 2>/dev/null | wc -l)
+            echo "Symbols captured (60Hz): ${SYMS60}"
+            if [ "${SYMS60}" -lt 1000 ]; then
+              echo "::warning::libmain60.so yielded only ${SYMS60} symbols -- 60Hz crash logs from this build will not symbolize."
+            fi
+            gzip -9 "$OUT60"
+          fi
           ls -la symbols/
 
       # GeneralsX @bugfix Android CI 06/08/2026 CI never stripped debug
@@ -443,7 +466,14 @@ jobs:
       - name: Strip debug symbols
         run: |
           STRIP="$(ls "${ANDROID_NDK_HOME}"/toolchains/llvm/prebuilt/*/bin/llvm-strip | head -1)"
+          # GeneralsX @bugfix Android CI 08/12/2026 The dual-hz second
+          # engines (build/dual-hz/libmain60.so, libgenerals60.so) must be
+          # stripped too: run #27 shipped libmain60.so with full DWARF
+          # (294MB) because this list never named it, inflating the APK
+          # to 142MB. Their symbol tables were collected in the step above.
           for lib in "build/${{ env.PRESET }}/GeneralsMD/Code/Main/libmain.so" \
+                     "build/dual-hz/libmain60.so" \
+                     "build/dual-hz/libgenerals60.so" \
                      "build/${{ env.PRESET }}/_deps/sdl3-build/libSDL3.so" \
                      "build/${{ env.PRESET }}/_deps/sdl3_image-build/libSDL3_image.so" \
                      "build/${{ env.PRESET }}/_deps/openal_soft-build/libopenal.so" \
