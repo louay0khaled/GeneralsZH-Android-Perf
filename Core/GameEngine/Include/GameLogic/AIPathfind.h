@@ -161,6 +161,13 @@ public:
 	void appendNode( const Coord3D *pos, PathfindLayerEnum layer );				///< Create a new node at the end of the path
 	void setBlockedByAlly(Bool blocked) {m_blockedByAlly = blocked;}
 	Bool getBlockedByAlly() {return m_blockedByAlly;}
+	// GeneralsX @performance Muse 09/12/2026 A partial path ends at the
+	// closest cell a capped search reached, short of its destination; the
+	// unit follows it and a continuation search refines the rest en route
+	// (AIUpdateInterface::schedulePartialContinuation), so a cap can never
+	// leave a unit with no way at all.
+	void setIsPartial(Bool partial) {m_isPartial = partial;}
+	Bool getIsPartial() const {return m_isPartial;}
 	void optimize( const Object *obj, LocomotorSurfaceTypeMask acceptableSurfaces, Bool blocked );			///< Optimize the path to discard redundant nodes
 
 	void optimizeGroundPath( Bool crusher, Int diameter );			///< Optimize the ground path to discard redundant nodes
@@ -191,6 +198,7 @@ protected:
 	PathNode*		m_pathTail;
 	Bool				m_isOptimized;											///< True if the path has been optimized
 	Bool				m_blockedByAlly;										///< An ally needs to move off of this path.
+	Bool				m_isPartial;												///< Ends short of the destination (capped search); a continuation refines it.
 	// caching info for computePointOnPath.
 	Bool										m_cpopValid;
 	Int											m_cpopCountdown;				///< We only return the same cpop MAX_CPOP times.  It is occasionally possible to get stuck.
@@ -907,6 +915,12 @@ public:
 		PathfindLayerEnum layer, const Coord3D& startWorld, const Coord3D& endWorld,
 		Bool blocked, Bool allowPinched );	///< Return true if the straight line between the given points is passable
 
+	// GeneralsX @performance Muse 09/12/2026 TRUE while every optimized segment
+	// of path is still line-passable for obj under the current grid; the
+	// repath-suppression gates use it to tell a transient unit block (wait,
+	// separation handles it) from a path the grid itself invalidated.
+	Bool isPathStillPassable( const Object *obj, Path *path );
+
 	void moveAlliesAwayFromDestination( Object *obj,const Coord3D& destination);
 
 	Bool isGroundPathPassable( Bool isCrusher, const Coord3D& startWorld, PathfindLayerEnum startLayer,
@@ -965,6 +979,7 @@ protected:
 	void closeSearch( void );
 	void dropSuspendedSearch( void );
 	void settleSuspendedSearch( void );
+
 	Path *findHierarchicalPath( Bool isHuman, const LocomotorSet& locomotorSet, const Coord3D *from, const Coord3D *to, Bool crusher);
 	Path *findClosestHierarchicalPath( Bool isHuman, const LocomotorSet& locomotorSet, const Coord3D *from, const Coord3D *to, Bool crusher);
 	Path *internal_findHierarchicalPath( Bool isHuman, const LocomotorSurfaceTypeMask locomotorSurface, const Coord3D *from, const Coord3D *to, Bool crusher, Bool closestOK);
@@ -1126,6 +1141,7 @@ private:
 	};
 	ResumableSearch m_search;
 	ObjectID		m_queueOwnerID;		///< the unit whose turn in the queue is running, INVALID_ID outside it
+
 
 #if RTS_ZEROHOUR && RETAIL_COMPATIBLE_CRC
 public:

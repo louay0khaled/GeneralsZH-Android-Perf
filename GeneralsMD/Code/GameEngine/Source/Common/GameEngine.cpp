@@ -1411,9 +1411,10 @@ static void gxTraceEngineUpdatePhase(
 		// device log proves the per-tick search bound holds.
 		{
 			const GXTrace::PathStats &ps = GXTrace::pathStats();
-			GX_PERF_TRACE("[GX-PATH] started=%ld completed=%ld suspended=%ld cells=%ld zoneMs=%.2f zoneMaxMs=%.2f zoneSwaps=%ld\n",
+			GX_PERF_TRACE("[GX-PATH] started=%ld completed=%ld suspended=%ld cells=%ld zoneMs=%.2f zoneMaxMs=%.2f zoneSwaps=%ld flowFields=%ld fieldHits=%ld clustersExpanded=%ld repathsSuppressed=%ld partialContinuations=%ld\n",
 				ps.started, ps.completed, ps.suspended, ps.cells,
-				ps.zoneUs / 1000.0, ps.zoneMaxUs / 1000.0, ps.zoneSwaps);
+				ps.zoneUs / 1000.0, ps.zoneMaxUs / 1000.0, ps.zoneSwaps,
+				ps.flowFields, ps.fieldHits, ps.clustersExpanded, ps.repathsSuppressed, ps.partialContinuations);
 			GXTrace::pathStatsClear();
 		}
 		s_prevAvgMs = (elapsedUs / 1000.0) / s_frames;

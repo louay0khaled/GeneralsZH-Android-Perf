@@ -185,6 +185,58 @@ namespace GXTrace
 		return enabled;
 	}
 
+	// GeneralsX @performance Muse 09/12/2026 v0.5 flow-field kill switch:
+	// GX_NOFLOWFIELD set to anything but empty/"0", or a "gx_noflowfield.txt" file
+	// in the game data folder, disables flow-field routing so every queued
+	// request runs its own A* search (v0.3 behaviour) for an A/B run.
+	inline bool computeFlowFieldDisabled()
+	{
+		const char *env = getenv("GX_NOFLOWFIELD");
+		if (env != nullptr && env[0] != '\0' && env[0] != '0') {
+			return true;
+		}
+
+		FILE *marker = fopen("gx_noflowfield.txt", "r");
+		if (marker != nullptr) {
+			fclose(marker);
+			return true;
+		}
+
+		return false;
+	}
+
+	inline bool isFlowFieldEnabled()
+	{
+		static const bool enabled = !computeFlowFieldDisabled();
+		return enabled;
+	}
+
+	// GeneralsX @performance Muse 09/12/2026 v0.5 repath-suppression kill switch:
+	// GX_NOSUPPRESS set to anything but empty/"0", or a "gx_nosuppress.txt" file
+	// in the game data folder, disables the repath gates (target-moved and
+	// transient-blocking suppression) for an A/B run.
+	inline bool computeSuppressDisabled()
+	{
+		const char *env = getenv("GX_NOSUPPRESS");
+		if (env != nullptr && env[0] != '\0' && env[0] != '0') {
+			return true;
+		}
+
+		FILE *marker = fopen("gx_nosuppress.txt", "r");
+		if (marker != nullptr) {
+			fclose(marker);
+			return true;
+		}
+
+		return false;
+	}
+
+	inline bool isSuppressEnabled()
+	{
+		static const bool enabled = !computeSuppressDisabled();
+		return enabled;
+	}
+
 	// GeneralsX @feature Android port 09/09/2026 A third, separate opt-in, for the
 	// [GX-AUDIO] instrumentation. Chasing the silent intro movies and the fragmenting
 	// loading music took several device sessions, and every one of them needed a log
@@ -380,6 +432,16 @@ namespace GXTrace
 		double zoneUs = 0.0;
 		double zoneMaxUs = 0.0;
 		long zoneSwaps = 0;
+		// GeneralsX @performance Muse 09/12/2026 v0.5 work-reduction proof:
+		// flow fields built and sampled (one field serves a whole group),
+		// clusters expanded building them, repaths the suppression gates
+		// held back, and partial paths that scheduled a continuation search
+		// instead of losing the way.
+		long flowFields = 0;
+		long fieldHits = 0;
+		long clustersExpanded = 0;
+		long repathsSuppressed = 0;
+		long partialContinuations = 0;
 	};
 
 	inline PathStats &pathStats()

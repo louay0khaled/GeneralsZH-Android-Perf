@@ -54,6 +54,7 @@
 #include "GameLogic/AITNGuard.h"
 #include "GameLogic/AIStateMachine.h"
 #include "GameLogic/AIPathfind.h"
+#include "GXTrace.h" // GeneralsX @performance Muse 09/12/2026 repath-suppression gates + [GX-PATH] counter
 #include "GameLogic/Locomotor.h"
 #include "GameLogic/PartitionManager.h"
 #include "GameLogic/PolygonTrigger.h"
@@ -221,6 +222,46 @@ static Bool isSamePosition( const Coord3D *ourPos, const Coord3D *prevTargetPos,
 		return false;
 
 	return true;
+}
+
+// GeneralsX @performance Muse 09/12/2026 Repath-suppression gate (a): a
+// target that moved less than two pathfind cells from where the current
+// path aims does not earn a new search while the unit is still en route -
+// isSamePosition's dist/10 tolerance shrinks below two cells at close
+// range, which is exactly where attack repaths storm. The final approach
+// is not suppressed: callers only apply this while path remains, and the
+// attack states re-evaluate weapon range every frame at the path's end.
+static Bool targetMovedLessThanTwoCells( const Coord3D *prevTargetPos, const Coord3D *curTargetPos )
+{
+	const Real dx = curTargetPos->x - prevTargetPos->x;
+	const Real dy = curTargetPos->y - prevTargetPos->y;
+	const Real twoCells = 2.0f * PATHFIND_CELL_SIZE_F;
+	return dx * dx + dy * dy < twoCells * twoCells;
+}
+
+static void countRepathSuppressed()
+{
+	if (GXTrace::isPerfEnabled())
+		++GXTrace::pathStats().repathsSuppressed;
+}
+
+// GeneralsX @performance Muse 09/12/2026 Repath-suppression gate (b): a
+// blocked unit whose path is still passable under the current grid is
+// waiting on other units, not on the grid - locomotor separation and
+// move-away resolve that without a search. Suppress the blocked repath
+// until the unit has been blocked a full second (LOGICFRAMES_PER_SECOND
+// frames, so 30@30Hz / 60@60Hz), after which the repath proceeds as the
+// bounded unstick it always was.
+static Bool suppressBlockedRepath( Object *obj, AIUpdateInterface *ai )
+{
+	if (!GXTrace::isSuppressEnabled())
+		return false;
+	Path *path = ai->getPath();
+	if (!path)
+		return false;
+	if (ai->getNumFramesBlocked() >= LOGICFRAMES_PER_SECOND)
+		return false;
+	return TheAI->pathfinder()->isPathStillPassable(obj, path);
 }
 
 //----------------------------------------------------------------------------------------------------------
@@ -1812,9 +1853,17 @@ StateReturnType AIInternalMoveToState::update()
 	}
 	Bool blocked=false;
 	if (ai->isBlockedAndStuck() || ai->getNumFramesBlocked()>2*LOGICFRAMES_PER_SECOND) {
-		forceRecompute = true;
-		blocked = true;
-		m_blockedRepathTimestamp = TheGameLogic->getFrame();
+		// GeneralsX @performance Muse 09/12/2026 Gate (b): transient unit
+		// blocking on a still-passable path waits for separation instead of
+		// repathing; a full second blocked (or a grid-invalidated path)
+		// repaths as before.
+		if (suppressBlockedRepath(obj, ai)) {
+			countRepathSuppressed();
+		} else {
+			forceRecompute = true;
+			blocked = true;
+			m_blockedRepathTimestamp = TheGameLogic->getFrame();
+		}
 		// Intense debug logging jba.
 		//DEBUG_LOG(("Info - Blocked - recomputing."));
 	}
@@ -1876,7 +1925,17 @@ StateReturnType AIInternalMoveToState::update()
 	// if our goal has moved, recompute our path
 	if (forceRecompute || TheGameLogic->getFrame() - m_pathTimestamp > MIN_REPATH_TIME)
 	{
-		if (forceRecompute || !isSamePosition(obj->getPosition(), &m_pathGoalPosition, &m_goalPosition ))
+		Bool goalMoved = !isSamePosition(obj->getPosition(), &m_pathGoalPosition, &m_goalPosition );
+		// GeneralsX @performance Muse 09/12/2026 Gate (a): a goal that moved
+		// under two cells keeps the current path; the unit arrives within
+		// destination-adjustment distance of it.
+		if (goalMoved && !forceRecompute && GXTrace::isSuppressEnabled()
+			&& targetMovedLessThanTwoCells(&m_pathGoalPosition, &m_goalPosition))
+		{
+			goalMoved = false;
+			countRepathSuppressed();
+		}
+		if (forceRecompute || goalMoved)
 		{
 			// goal moved - repath
 			if (!computePath())
@@ -2418,7 +2477,13 @@ Bool AIAttackApproachTargetState::computePath()
 
 	if (ai->isBlockedAndStuck())
 	{
-		forceRepath = true;
+		// GeneralsX @performance Muse 09/12/2026 Gate (b): transient blocking
+		// on a still-passable approach path does not force a repath.
+		if (suppressBlockedRepath(getMachineOwner(), ai)) {
+			countRepathSuppressed();
+		} else {
+			forceRepath = true;
+		}
 		// Intense logging. jba
 		//CRCDEBUG_LOG(("AIAttackApproachTargetState::computePath - stuck, recomputing for object %d", getMachineOwner()->getID()));
 	}
@@ -2448,6 +2513,17 @@ Bool AIAttackApproachTargetState::computePath()
 		if (!forceRepath && isSamePosition(source->getPosition(), &m_prevVictimPos, getMachineGoalObject()->getPosition() ))
 		{
 			CRCDEBUG_LOG(("AIAttackApproachTargetState::computePath - bailing because victim in same place for object %d", getMachineOwner()->getID()));
+			return true;
+		}
+
+		// GeneralsX @performance Muse 09/12/2026 Gate (a): the victim moved
+		// under two cells and this unit still has path to travel - keep the
+		// approach path; weapon range is re-evaluated at its end.
+		if (!forceRepath && GXTrace::isSuppressEnabled() && ai->getPath()
+			&& targetMovedLessThanTwoCells(&m_prevVictimPos, getMachineGoalObject()->getPosition())
+			&& ai->getLocomotorDistanceToGoal() > 2.0f * PATHFIND_CELL_SIZE_F)
+		{
+			countRepathSuppressed();
 			return true;
 		}
 
@@ -2882,6 +2958,16 @@ Bool AIAttackPursueTargetState::computePath()
 		// if our victim's position hasn't changed, don't re-path
 		if (!forceRepath && isSamePosition(source->getPosition(), &m_prevVictimPos, getMachineGoalObject()->getPosition() ))
 			return true;
+
+		// GeneralsX @performance Muse 09/12/2026 Gate (a): under two cells of
+		// victim movement keeps the pursuit path while path remains.
+		if (!forceRepath && GXTrace::isSuppressEnabled() && ai->getPath()
+			&& targetMovedLessThanTwoCells(&m_prevVictimPos, getMachineGoalObject()->getPosition())
+			&& ai->getLocomotorDistanceToGoal() > 2.0f * PATHFIND_CELL_SIZE_F)
+		{
+			countRepathSuppressed();
+			return true;
+		}
 
 		Weapon* weapon = source->getCurrentWeapon();
 		if (!weapon)

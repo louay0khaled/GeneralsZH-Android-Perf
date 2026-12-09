@@ -460,6 +460,11 @@ private:
 
 public:
 	void doPathfind( PathfindServicesInterface *pathfinder );
+	// GeneralsX @performance Muse 09/12/2026 If the path just computed is
+	// partial (a capped search stopped at the closest cell), keep the unit
+	// waiting and re-queue it shortly: it follows the partial meanwhile and
+	// the continuation search refines the rest en route.
+	void schedulePartialContinuation();
 	void requestPath( Coord3D *destination, Bool isGoalDestination );	///< Queues a request to pathfind to destination.
 	void requestAttackPath( ObjectID victimID, const Coord3D* victimPos );	///< computes path to attack the current target, returns false if no path
 	void requestApproachPath( Coord3D *destination );	///< computes path to attack the current target, returns false if no path

@@ -261,6 +261,7 @@ m_path(nullptr),
 m_pathTail(nullptr),
 m_isOptimized(FALSE),
 m_blockedByAlly(FALSE),
+m_isPartial(FALSE),
 m_cpopRecentStart(nullptr),
 m_cpopCountdown(MAX_CPOP),
 m_cpopValid(FALSE)
@@ -296,9 +297,15 @@ void Path::crc( Xfer *xfer )
 void Path::xfer( Xfer *xfer )
 {
   // version
-  XferVersion currentVersion = 1;
+  // GeneralsX @performance Muse 09/12/2026 Version 2 adds m_isPartial so a
+  // loaded partial path still schedules its continuation search.
+  XferVersion currentVersion = 2;
   XferVersion version = currentVersion;
   xfer->xferVersion( &version, currentVersion );
+
+	if (version >= 2) {
+		xfer->xferBool( &m_isPartial );
+	}
 
 	PathNode *node = m_path;
 	Int count = 0;
@@ -7163,6 +7170,27 @@ void Pathfinder::settleSuspendedSearch( void )
 	m_search.result = path;
 }
 
+/* GeneralsX @performance Muse 09/12/2026 Ground truth for the repath gates:
+	TRUE while every optimized segment of the path is still line-passable for
+	this unit. Unit occupancy does not invalidate a segment (separation and
+	move-away handle that); only the grid does. */
+Bool Pathfinder::isPathStillPassable( const Object *obj, Path *path )
+{
+	if (!obj || !path || !path->getFirstNode())
+		return false;
+	AIUpdateInterface *ai = obj->getAIUpdateInterface();
+	if (!ai)
+		return false;
+	const LocomotorSurfaceTypeMask surfaces = ai->getLocomotorSet().getValidSurfaces();
+	for (PathNode *node = path->getFirstNode(); node && node->getNextOptimized(); node = node->getNextOptimized())
+	{
+		if (!isLinePassable(obj, surfaces, node->getLayer(), *node->getPosition(),
+			*node->getNextOptimized()->getPosition(), false, true))
+			return false;
+	}
+	return true;
+}
+
 /* The main search's A* loop, from wherever it last stopped. With mayStop, running
    out of the queue's cells for the frame stops the search where it stands - its
    cells stay on the lists and its unit keeps the head of its line - and the next
@@ -7314,6 +7342,10 @@ Path *Pathfinder::continueFindPath( Object *obj, const LocomotorSet& locomotorSe
 		m_isTunneling = false;
 		Path *path = buildActualPath( obj, locomotorSet.getValidSurfaces(), from, s.closestCell, centerInCell, false );
 		if (path) {
+			// GeneralsX @performance Muse 09/12/2026 Mark the cap partial so
+			// the unit schedules a continuation search en route instead of
+			// treating the closest cell as its destination.
+			path->setIsPartial(true);
 			if (GXTrace::isPerfEnabled()) {
 				GXTrace::PathStats &ps = GXTrace::pathStats();
 				++ps.completed;
@@ -7848,16 +7880,36 @@ Path *Pathfinder::findGroundPath( const Coord3D *from,
 	// until goal is found.
 	//
 	Int cellCount = 0;
+	// GeneralsX @performance Muse 09/12/2026 Track the closest cell reached
+	// so a cap-cut search answers with a partial ground path instead of none
+	// (the group keeps moving toward its goal and recomputes from closer in).
+	PathfindCell *groundStartCell = parentCell;
+	PathfindCell *groundClosestCell = nullptr;
+	Real groundClosestDistSqr = 1.0e30f;
+	Bool groundHitCap = false;
 	while( !m_openList.empty() )
 	{
 		// GeneralsX @performance Muse 08/12/2026 Bounded like the main search:
 		// past twice the frame's cells the search gives up and the caller asks
 		// again, instead of running for seconds in one tick.
 		if (cellCount > 2 * (Int)PATHFIND_CELLS_PER_FRAME)
+		{
+			groundHitCap = true;
 			break;
+		}
 		// take head cell off of open list - it has lowest estimated total path cost
 		parentCell = m_openList.getHead();
 		parentCell->removeFromOpenList(m_openList);
+		{
+			const Int dx = (Int)parentCell->getXIndex() - cell.x;
+			const Int dy = (Int)parentCell->getYIndex() - cell.y;
+			const Real distSqr = (Real)(dx * dx + dy * dy);
+			if (distSqr < groundClosestDistSqr)
+			{
+				groundClosestDistSqr = distSqr;
+				groundClosestCell = parentCell;
+			}
+		}
 
 		if (parentCell == goalCell)
 		{
@@ -8033,6 +8085,23 @@ Path *Pathfinder::findGroundPath( const Coord3D *from,
 
 			// insert newCell in open list such that open list is sorted, smallest total path cost first
 			newCell->putOnSortedOpenList( m_openList );
+		}
+	}
+	// GeneralsX @performance Muse 09/12/2026 Cap-cut, not exhausted: answer
+	// with the ground path to the closest cell reached. AIGroup guides its
+	// members along it and recomputes the ground path on the next group
+	// order/regroup, so the group advances instead of standing still.
+	if (groundHitCap && groundClosestCell && groundClosestCell != groundStartCell)
+	{
+		m_isTunneling = false;
+		Path *path = buildGroundPath(crusher, from, groundClosestCell, centerInCell, pathDiameter);
+		if (path)
+		{
+			path->setIsPartial(true);
+			cleanOpenAndClosedLists();
+			parentCell->releaseInfo();
+			goalCell->releaseInfo();
+			return path;
 		}
 	}
 	// failure - goal cannot be reached
@@ -11068,8 +11137,19 @@ Path *Pathfinder::getMoveAwayFromPath(Object* obj, Object *otherObj,
 	boxHalfWidth += otherRadius*PATHFIND_CELL_SIZE_F;
 	if (otherCenter) boxHalfWidth+=PATHFIND_CELL_SIZE_F/2;
 
+	// GeneralsX @performance Muse 09/12/2026 Step-aside cap (Reforged
+	// 2bdc9187): unbounded, this search sent units 24+ cells away and ate
+	// most of the tick in column jams, cascading more step-asides. Past 400
+	// expansions the unit counts as walled in and stays put (the caller's
+	// existing failure path) - a step-aside is not a move order, so failing
+	// loses nothing the unit was ordered to do. Counts cells: deterministic.
+	const Int MOVE_AWAY_CELL_LIMIT = 400;
+	Int moveAwayCells = 0;
+
 	while( !m_openList.empty() )
 	{
+		if (++moveAwayCells > MOVE_AWAY_CELL_LIMIT)
+			break;
 		// take head cell off of open list - it has lowest estimated total path cost
 		parentCell = m_openList.getHead();
 		parentCell->removeFromOpenList(m_openList);
@@ -11308,11 +11388,31 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 		return nullptr;
 	}
 
+	// GeneralsX @performance Muse 09/12/2026 Closest-cell tracking for the
+	// CELL_LIMIT partial answer below.
+	PathfindCell *patchStartCell = parentCell;
+	PathfindCell *patchBestCell = nullptr;
+	Real patchBestDistSqr = 1.0e30f;
+
 	while( !m_openList.empty() )
 	{
 		// take head cell off of open list - it has lowest estimated total path cost
 		parentCell = m_openList.getHead();
 		parentCell->removeFromOpenList(m_openList);
+
+		// GeneralsX @performance Muse 09/12/2026 Remember the popped cell
+		// nearest the goal: if CELL_LIMIT cuts the search, the unit still
+		// gets a partial patch toward it plus a continuation search.
+		{
+			const Real dx = (Real)parentCell->getXIndex() - (Real)goalCellNdx.x;
+			const Real dy = (Real)parentCell->getYIndex() - (Real)goalCellNdx.y;
+			const Real distSqr = dx * dx + dy * dy;
+			if (distSqr < patchBestDistSqr)
+			{
+				patchBestDistSqr = distSqr;
+				patchBestCell = parentCell;
+			}
+		}
 
 		Coord3D cellCenter;
 		adjustCoordToCell(parentCell->getXIndex(), parentCell->getYIndex(), centerInCell, cellCenter, parentCell->getLayer());
@@ -11362,6 +11462,24 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 			// Check to see if we can change layers in this cell.
 			checkChangeLayers(parentCell);
 			cellCount += examineNeighboringCells(parentCell, nullptr, locomotorSet, isHuman, centerInCell, radius, startCellNdx, obj, NO_ATTACK);
+		}
+	}
+
+	// GeneralsX @performance Muse 09/12/2026 CELL_LIMIT cut the search
+	// before it rejoined the original path: answer with a partial patch to
+	// the closest cell reached, marked partial so a continuation search
+	// refines it en route instead of the unit stopping for a second.
+	if (cellCount >= CELL_LIMIT && patchBestCell && patchBestCell != patchStartCell)
+	{
+		m_isTunneling = false;
+		Path *path = buildActualPath(obj, locomotorSet.getValidSurfaces(), obj->getPosition(), patchBestCell, centerInCell, blocked);
+		if (path)
+		{
+			path->setIsPartial(true);
+			cleanOpenAndClosedLists();
+			parentCell->releaseInfo();
+			candidateGoal->releaseInfo();
+			return path;
 		}
 	}
 
@@ -11535,6 +11653,9 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 	//
 
 	PathfindCell *closestCell = nullptr;
+	// GeneralsX @performance Muse 09/12/2026 Remember the start cell so the
+	// cap partial below never answers with a stay-where-you-are path.
+	PathfindCell *attackStartCell = parentCell;
 	Real closestDistanceSqr = FLT_MAX;
 	Bool checkLOS = false;
 	if (!victim) {
@@ -11729,10 +11850,29 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 		cleanOpenAndClosedLists();
 		return path;
 	}
+#endif
+	// GeneralsX @performance Muse 09/12/2026 ATTACK_CELL_LIMIT cut the
+	// search (the disabled block above sketched this in retail): answer with
+	// the path to the closest cell reached, marked partial so a continuation
+	// attack search refines it en route. A search that exhausted its open
+	// list below the limit still fails as before - the victim is genuinely
+	// unreachable and the state machine's failure handling owns that case.
+	if (cellCount >= ATTACK_CELL_LIMIT && closestCell && closestCell != attackStartCell)
+	{
+		m_isTunneling = false;
+		Path *path = buildActualPath(obj, locomotorSet.getValidSurfaces(), obj->getPosition(), closestCell, centerInCell, false);
+		if (path)
+		{
+			path->setIsPartial(true);
+			cleanOpenAndClosedLists();
+			parentCell->releaseInfo();
+			goalCell->releaseInfo();
+			return path;
+		}
+	}
 #if defined(RTS_DEBUG)
 	DEBUG_LOG(("%d (%d cells) Attack Pathfind failed from (%f,%f) to (%f,%f) --", TheGameLogic->getFrame(), cellCount, from->x, from->y, victim->getPosition()->x, victim->getPosition()->y));
 	DEBUG_LOG(("Unit '%s', attacking '%s' time %f", obj->getTemplate()->getName().str(),  victim->getTemplate()->getName().str(), (::GetTickCount()-startTimeMS)/1000.0f));
-#endif
 #endif
 #ifdef DUMP_PERF_STATS
 	TheGameLogic->incrementOverallFailedPathfinds();
@@ -11819,6 +11959,7 @@ Path *Pathfinder::findSafePath( const Object *obj, const LocomotorSet& locomotor
 	//
 
 	Real farthestDistanceSqr = 0;
+	Bool safeTookIntermediate = false; // GeneralsX @performance Muse 09/12/2026 MAX_CELLS cut the search
 
 	while( !m_openList.empty() )
 	{
@@ -11853,6 +11994,9 @@ Path *Pathfinder::findSafePath( const Object *obj, const LocomotorSet& locomotor
 				DEBUG_LOG(("Took intermediate path, dist %f, goal dist %f", sqrt(farthestDistanceSqr), repulsorRadius));
 #endif
 				ok = true; // Already a big search, just take this one.
+				// GeneralsX @performance Muse 09/12/2026 Remember the cap cut
+				// this search so the answer can be marked partial below.
+				safeTookIntermediate = true;
 			}
 		}
 		if ( ok &&
@@ -11885,6 +12029,11 @@ Path *Pathfinder::findSafePath( const Object *obj, const LocomotorSet& locomotor
 #endif
 			// construct and return path
 			Path *path = buildActualPath( obj, locomotorSet.getValidSurfaces(), obj->getPosition(), parentCell, centerInCell, false);
+			// GeneralsX @performance Muse 09/12/2026 An intermediate cell short
+			// of the safe radius is a partial: the unit retreats along it and a
+			// continuation safe search refines the rest en route.
+			if (safeTookIntermediate && distSqr <= repulsorDistSqr)
+				path->setIsPartial(true);
 #if RETAIL_COMPATIBLE_PATHFINDING
 			if (!s_useFixedPathfinding) {
 				parentCell->releaseInfo();
@@ -11999,6 +12148,7 @@ void Pathfinder::crc( Xfer *xfer )
 	CRCDEBUG_LOG(("m_wallHeight: %8.8X", ((XferCRC *)xfer)->getCRC()));
 	xfer->xferInt(&m_cumulativeCellsAllocated);
 	CRCDEBUG_LOG(("m_cumulativeCellsAllocated: %8.8X", ((XferCRC *)xfer)->getCRC()));
+
 
 }
 

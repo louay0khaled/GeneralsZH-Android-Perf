@@ -54,6 +54,7 @@
 
 #include "GameLogic/AI.h"
 #include "GameLogic/AIPathfind.h"
+#include "GXTrace.h" // GeneralsX @performance Muse 09/12/2026 [GX-PATH] partial-continuation counter
 #include "GameLogic/Locomotor.h"
 #include "GameLogic/Module/AIUpdate.h"
 #include "GameLogic/Module/BodyModule.h"
@@ -433,6 +434,7 @@ void AIUpdateInterface::doPathfind( PathfindServicesInterface *pathfinder )
 			getObject()->getPosition(),
 			&pos1, 	&pos2,
 			getObject()->getVisionRange() + TheAI->getAiData()->m_repulsedDistance);
+		schedulePartialContinuation();
 		return;
 	}
 	if (m_isApproachPath & !isDoingGroundMovement()) {
@@ -446,6 +448,7 @@ void AIUpdateInterface::doPathfind( PathfindServicesInterface *pathfinder )
 			TheAI->pathfinder()->updateGoal(getObject(), getPath()->getLastNode()->getPosition(),
 				getPath()->getLastNode()->getLayer());
 		}
+		schedulePartialContinuation();
 		return;
 	}
 	if (m_isAttackPath) {
@@ -460,6 +463,7 @@ void AIUpdateInterface::doPathfind( PathfindServicesInterface *pathfinder )
 			}
 			//CRCDEBUG_LOG(("AIUpdateInterface::doPathfind() - m_isAttackPath = TRUE after computeAttackPath"));
 			m_isAttackPath = TRUE;
+			schedulePartialContinuation();
 			return;
 		}
 		//CRCDEBUG_LOG(("AIUpdateInterface::doPathfind() - m_isAttackPath = FALSE after computeAttackPath()"));
@@ -476,6 +480,7 @@ void AIUpdateInterface::doPathfind( PathfindServicesInterface *pathfinder )
 		TheAI->pathfinder()->updateGoal(getObject(), getPath()->getLastNode()->getPosition(),
 			getPath()->getLastNode()->getLayer());
 	}
+	schedulePartialContinuation();
 	if (m_queueForPathFrame > TheGameLogic->getFrame()) {
 		m_waitingForPath = TRUE;
 	}
@@ -486,6 +491,29 @@ void AIUpdateInterface::doPathfind( PathfindServicesInterface *pathfinder )
 		wakeUpNow();
 	}
 #endif
+}
+
+/* GeneralsX @performance Muse 09/12/2026 A capped search answered with a
+	partial path (Path::getIsPartial): the unit follows it now and a
+	continuation search half a second later refines the rest from wherever it
+	has reached, instead of the unit treating the closest cell as its
+	destination or stopping outright. The requested destination and request
+	flags stay as the original order set them, so the continuation re-runs
+	the same kind of search (move, attack, safe) through doPathfind. The
+	half-second delay bounds the re-search rate when a cap keeps cutting. */
+//-------------------------------------------------------------------------------------------------
+void AIUpdateInterface::schedulePartialContinuation()
+{
+	if (!m_path || !m_path->getIsPartial()) {
+		return;
+	}
+	// keep moving along the partial while the continuation is pending
+	setLocomotorGoalPositionOnPath();
+	m_waitingForPath = TRUE;
+	setQueueForPathTime(LOGICFRAMES_PER_SECOND / 2);
+	if (GXTrace::isPerfEnabled()) {
+		++GXTrace::pathStats().partialContinuations;
+	}
 }
 
 /* Requests a path to be found.  Note that if it is possible to do it without having to use the
@@ -1778,6 +1806,12 @@ Bool AIUpdateInterface::computePath( PathfindServicesInterface *pathServices, Co
 		theNewPath = pathServices->findClosestPath( getObject(), m_locomotorSet, getObject()->getPosition(),
 			destination, m_isBlockedAndStuck, pathCostFactor, FALSE );
 		m_retryPath = true;
+	}
+	// GeneralsX @performance Muse 09/12/2026 A partial path's continuation
+	// must aim at the real destination, not at the closest point a fallback
+	// search adjusted it to.
+	if (theNewPath && theNewPath->getIsPartial()) {
+		*destination = originalDestination;
 	}
 	TheAI->pathfinder()->setIgnoreObstacleID( INVALID_ID );
 	if (theNewPath) {
