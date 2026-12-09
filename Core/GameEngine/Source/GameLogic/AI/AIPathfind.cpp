@@ -2158,7 +2158,7 @@ inline Bool PathfindCell::isObstaclePresent(ObjectID objID) const
 /**
  * return true if the obstacle in the cell is KINDOF_CAN_SEE_THROUGHT_STRUCTURE
  */
-inline Bool PathfindCell::isObstacleTransparent() const
+Bool PathfindCell::isObstacleTransparent() const
 {
 #if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
 	if (s_useFixedPathfinding) {
@@ -2174,7 +2174,7 @@ inline Bool PathfindCell::isObstacleTransparent() const
 /**
  * return true if the given obstacle in the cell is a fence.
  */
-inline Bool PathfindCell::isObstacleFence() const
+Bool PathfindCell::isObstacleFence() const
 {
 #if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
 	if (s_useFixedPathfinding) {
