@@ -42,6 +42,7 @@ class Object;
 class Weapon;
 class PathfindZoneManager;
 class PathfindCell;
+class FlowFieldEngine;
 
 // How close is close enough when moving.
 
@@ -142,6 +143,12 @@ struct ClosestPointOnPathInfo
 	Real								distAlongPath;
 	Coord3D							posOnPath;
 	PathfindLayerEnum		layer;
+	// GeneralsX @performance Muse 09/12/2026 Flow-field steering (Reforged
+	// v5.0.0): how far ahead the route bends and how sharp the bend is, so
+	// a follower can start its turn before the corner. Classic paths leave
+	// both at their defaults; only flow samples fill them.
+	Real								bendDist = 0.0f;
+	Real								bendCos = 1.0f;
 };
 
 /**
@@ -168,6 +175,23 @@ public:
 	// leave a unit with no way at all.
 	void setIsPartial(Bool partial) {m_isPartial = partial;}
 	Bool getIsPartial() const {return m_isPartial;}
+	// GeneralsX @performance Muse 09/12/2026 Flow-field path (Reforged
+	// v5.0.0): the path carries only its start and goal nodes; the route
+	// itself lives in the shared field for (anchor goal cell, goal layer,
+	// locomotor class), and computePointOnPath samples that field instead
+	// of walking segments. One field steers every unit bound for the same
+	// goal area, which is where the group-order saving comes from.
+	Bool isFlowFieldPath(void) const { return m_isFlowFieldPath; }
+	void setFlowFieldInfo(const ICoord2D &anchorGoal, PathfindLayerEnum goalLayer, UnsignedByte locoClass)
+	{
+		m_isFlowFieldPath = TRUE;
+		m_flowAnchorGoal = anchorGoal;
+		m_flowGoalLayer = goalLayer;
+		m_flowLocoClass = locoClass;
+	}
+	const ICoord2D &getFlowAnchorGoal(void) const { return m_flowAnchorGoal; }
+	PathfindLayerEnum getFlowGoalLayer(void) const { return m_flowGoalLayer; }
+	UnsignedByte getFlowLocoClass(void) const { return m_flowLocoClass; }
 	void optimize( const Object *obj, LocomotorSurfaceTypeMask acceptableSurfaces, Bool blocked );			///< Optimize the path to discard redundant nodes
 
 	void optimizeGroundPath( Bool crusher, Int diameter );			///< Optimize the ground path to discard redundant nodes
@@ -205,6 +229,10 @@ protected:
 	Coord3D									m_cpopIn;
 	ClosestPointOnPathInfo	m_cpopOut;
 	const PathNode*					m_cpopRecentStart;
+	Bool										m_isFlowFieldPath;	///< Steered by a shared flow field, not by its nodes.
+	ICoord2D								m_flowAnchorGoal;		///< The field's quantized goal cell.
+	PathfindLayerEnum				m_flowGoalLayer;
+	UnsignedByte						m_flowLocoClass;
 };
 
 //----------------------------------------------------------------------------------------------------------
@@ -324,6 +352,11 @@ public:
 	void setType( CellType type );	///< set the cell type
 	CellType getType() const { return (CellType)m_type; }				///< get the cell type
 	CellFlags getFlags() const { return (CellFlags)m_flags; }				///< get the cell type
+	// GeneralsX @performance Muse 09/12/2026 Flow fields price a step onto
+	// a road cell at half cost for vehicles (Reforged v5.0.0), so the cell
+	// carries whether its center lies on a driven road (stampRoads).
+	Bool isRoad(void) const {return m_road != 0;}
+	void setRoad(Bool road) {m_road = road ? 1 : 0;}
 	Bool isAircraftGoal() const {return m_aircraftGoal != 0;}
 
 	Bool isObstaclePresent( ObjectID objID ) const;					///< return true if the given object ID is registered as an obstacle in this cell
@@ -443,6 +476,7 @@ private:
 	UnsignedByte m_flags : 4;                 ///< what type of units are in or moving through this cell.
 	UnsignedByte m_connectsToLayer : 4;       ///< This cell can pathfind onto this layer, if > LAYER_TOP.
 	UnsignedByte m_layer : 4;                 ///< Layer of this cell.
+	UnsignedInt m_road : 1;						///< This cell's center lies on a driven road.
 };
 
 typedef PathfindCell *PathfindCellP;
@@ -475,6 +509,11 @@ public:
 	void applyZone(); // Propagates m_zone to all cells.
 	void getStartCellIndex(ICoord2D *start) {*start = m_startCell;}
 	void getEndCellIndex(ICoord2D *end) {*end = m_endCell;}
+	Int getOriginX(void) const { return m_xOrigin; }
+	Int getOriginY(void) const { return m_yOrigin; }
+	Int getWidth(void) const { return m_width; }
+	Int getHeight(void) const { return m_height; }
+	Bool hasCells(void) const { return m_layerCells != nullptr; }
 
 	ObjectID getBridgeID();
 	Bool connectsZones(PathfindZoneManager *zm, const LocomotorSet& locomotorSet,Int zone1, Int zone2);
@@ -886,6 +925,43 @@ public:
 
 	void changeBridgeState( PathfindLayerEnum layer, Bool repaired );
 
+	// GeneralsX @performance Muse 09/12/2026 Flow-field routing (Reforged
+	// v5.0.0): findPath/findClosestPath/patchPath try a shared field first
+	// and fall back to the classic searches when it cannot serve (air,
+	// walls, building entries, unreachable goals, gx_noflowfield.txt).
+	FlowFieldEngine *getFlowFieldEngine( void ) { return m_flowField; }
+	const FlowFieldEngine *getFlowFieldEngine( void ) const { return m_flowField; }
+	void noteFlowCongestion( const Coord3D &pos );
+	Path *createFlowFieldPath(
+		const Object *obj,
+		const LocomotorSet &locomotorSet,
+		const Coord3D *from,
+		const Coord3D *to,
+		Bool snapToClosest,
+		Coord3D *adjustedTo
+	);
+	Bool sampleFlowField(
+		const Object *obj,
+		const Coord3D &unitPos,
+		PathfindLayerEnum unitLayer,
+		const Coord3D &exactGoalPos,
+		const ICoord2D &anchorGoal,
+		PathfindLayerEnum goalLayer,
+		UnsignedByte locoClass,
+		ClosestPointOnPathInfo &out,
+		Bool *deferred = nullptr		///< set when the unit's field waits for a later frame's build budget
+	);
+
+	// Clearance is a chamfer distance to the nearest impassable cell (5 per
+	// orthogonal step, 7 per diagonal, ceiling 60 = twelve cells): the flow
+	// field's vehicle wall band and medial charge read it, so it is rebuilt
+	// when structures change, throttled to once a second of game time.
+	enum { PF_CLEARANCE_ORTHO = 5, PF_CLEARANCE_DIAG = 7, PF_CLEARANCE_MAX = 60 };
+	void buildClearance( void );
+	void markClearanceDirty( void ) { m_clearanceDirty = true; }
+	void updateClearanceIfDirty( void );
+	void stampRoads( void );	///< Mark cells whose center lies on a driven road (flow fields price them at half cost).
+
 	Bool findBrokenBridge(const LocomotorSet &locomotorSet, const Coord3D *from, const Coord3D *to, ObjectID *bridgeID);
 
 	void newMap();
@@ -1140,6 +1216,13 @@ private:
 		ObjectID ignoreObstacleID;
 	};
 	ResumableSearch m_search;
+	FlowFieldEngine *m_flowField;							///< Shared flow fields (Reforged v5.0.0); null only before construction finishes.
+	UnsignedByte *m_clearance;									///< Chamfer distance to the nearest impassable cell, column-major [x*h+y].
+	Bool m_clearanceDirty;										///< A structure changed; rebuild when the throttle allows.
+	UnsignedInt m_clearanceFrame;							///< Logic frame the last clearance rebuild ran on.
+	UnsignedInt m_flowStatHits;									///< Last engine counters folded into GXTrace::PathStats (perf only).
+	UnsignedInt m_flowStatMisses;
+	UnsignedInt m_flowStatWork;
 	ObjectID		m_queueOwnerID;		///< the unit whose turn in the queue is running, INVALID_ID outside it
 
 

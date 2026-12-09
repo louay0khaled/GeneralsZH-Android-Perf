@@ -31,6 +31,9 @@
 
 #include "GXTrace.h"
 #include "GameLogic/AIPathfind.h"
+#include "GameLogic/FlowFieldPathfinder.h"
+#include "Common/MapObject.h"
+#include "GameClient/TerrainRoads.h"
 
 #include "Common/PerfTimer.h"
 #include "Common/Player.h"
@@ -262,10 +265,15 @@ m_pathTail(nullptr),
 m_isOptimized(FALSE),
 m_blockedByAlly(FALSE),
 m_isPartial(FALSE),
+m_isFlowFieldPath(FALSE),
+m_flowGoalLayer(LAYER_GROUND),
+m_flowLocoClass(0),
 m_cpopRecentStart(nullptr),
 m_cpopCountdown(MAX_CPOP),
 m_cpopValid(FALSE)
 {
+	m_flowAnchorGoal.x = 0;
+	m_flowAnchorGoal.y = 0;
 	m_cpopIn.zero();
 	m_cpopOut.distAlongPath=0;
 	m_cpopOut.layer = LAYER_GROUND;
@@ -298,13 +306,28 @@ void Path::xfer( Xfer *xfer )
 {
   // version
   // GeneralsX @performance Muse 09/12/2026 Version 2 adds m_isPartial so a
-  // loaded partial path still schedules its continuation search.
-  XferVersion currentVersion = 2;
+  // loaded partial path still schedules its continuation search. Version 3
+  // adds the flow-field steering metadata (anchor goal cell, goal layer,
+  // locomotor class) so a loaded flow path keeps sampling its field.
+  XferVersion currentVersion = 3;
   XferVersion version = currentVersion;
   xfer->xferVersion( &version, currentVersion );
 
 	if (version >= 2) {
 		xfer->xferBool( &m_isPartial );
+	}
+	if (version >= 3) {
+		xfer->xferBool( &m_isFlowFieldPath );
+		xfer->xferInt( &m_flowAnchorGoal.x );
+		xfer->xferInt( &m_flowAnchorGoal.y );
+		xfer->xferUser( &m_flowGoalLayer, sizeof(m_flowGoalLayer) );
+		xfer->xferUnsignedByte( &m_flowLocoClass );
+	} else if (xfer->getXferMode() == XFER_LOAD) {
+		m_isFlowFieldPath = FALSE;
+		m_flowAnchorGoal.x = 0;
+		m_flowAnchorGoal.y = 0;
+		m_flowGoalLayer = LAYER_GROUND;
+		m_flowLocoClass = 0;
 	}
 
 	PathNode *node = m_path;
@@ -793,6 +816,57 @@ void Path::computePointOnPath(
 	{
 		m_cpopValid = false;
 		return;
+	}
+	// GeneralsX @performance Muse 09/12/2026 Flow-field steering (Reforged
+	// v5.0.0): a flow path's two nodes say nothing about the route, so the
+	// shared field answers instead of the segment walk below. The last
+	// sample is reused while the unit drives a fraction of a cell (the
+	// field's answer cannot move that fast), and a sample deferred to a
+	// later frame's build budget keeps the last steer point rather than
+	// falling through to the straight line the two nodes would give.
+	if (m_isFlowFieldPath && m_pathTail != nullptr && TheAI && TheAI->pathfinder())
+	{
+		if (m_cpopValid && m_cpopCountdown > 0 && m_cpopOut.distAlongPath > PATHFIND_CELL_SIZE_F * 3.0f)
+		{
+			const Real dx = pos.x - m_cpopIn.x;
+			const Real dy = pos.y - m_cpopIn.y;
+			const Real dSq = dx * dx + dy * dy;
+			const Real kFlowReuseDist = PATHFIND_CELL_SIZE_F * 0.6f;
+			if (dSq < kFlowReuseDist * kFlowReuseDist)
+			{
+				out = m_cpopOut;
+				out.distAlongPath -= (Real)sqrt(dSq);
+				if (out.distAlongPath < 0.0f)
+					out.distAlongPath = 0.0f;
+				--m_cpopCountdown;
+				return;
+			}
+		}
+		const PathfindLayerEnum unitLayer = obj ? obj->getLayer() : m_path->getLayer();
+		Bool deferred = FALSE;
+		if (TheAI->pathfinder()->sampleFlowField(
+			obj,
+			pos,
+			unitLayer,
+			*m_pathTail->getPosition(),
+			m_flowAnchorGoal,
+			m_flowGoalLayer,
+			m_flowLocoClass,
+			out,
+			&deferred))
+		{
+			m_cpopIn = pos;
+			m_cpopOut = out;
+			m_cpopValid = TRUE;
+			m_cpopCountdown = 3;
+			return;
+		}
+		// its field is built on a later frame: keep driving at the last point the field gave
+		if (deferred && m_cpopValid)
+		{
+			out = m_cpopOut;
+			return;
+		}
 	}
 	out.layer = m_path->getLayer();
 
@@ -1344,6 +1418,7 @@ void PathfindCell::reset()
 
 	m_connectsToLayer = LAYER_INVALID;
 	m_layer = LAYER_GROUND;
+	m_road = 0;
 
 }
 
@@ -4310,8 +4385,10 @@ void PathfindLayer::classifyWallMapCell( Int i, Int j , PathfindCell *cell, Obje
 
 //----------------------- Pathfinder ---------------------------------------
 
-Pathfinder::Pathfinder() :m_map(nullptr)
+Pathfinder::Pathfinder() :m_map(nullptr), m_flowField(nullptr), m_clearance(nullptr),
+	m_clearanceDirty(true), m_clearanceFrame(0), m_flowStatHits(0), m_flowStatMisses(0), m_flowStatWork(0)
 {
+	m_flowField = new FlowFieldEngine();
 	debugPath = nullptr;
 	PathfindCellInfo::allocateCellInfos();
 	reset();
@@ -4319,6 +4396,10 @@ Pathfinder::Pathfinder() :m_map(nullptr)
 
 Pathfinder::~Pathfinder()
 {
+	delete m_flowField;
+	m_flowField = nullptr;
+	delete [] m_clearance;
+	m_clearance = nullptr;
 	PathfindCellInfo::releaseCellInfos();
 }
 
@@ -4332,6 +4413,16 @@ void Pathfinder::reset()
 
 	delete [] m_map;
 	m_map = nullptr;
+
+	delete [] m_clearance;
+	m_clearance = nullptr;
+	m_clearanceDirty = true;
+	m_clearanceFrame = 0;
+	m_flowStatHits = 0;
+	m_flowStatMisses = 0;
+	m_flowStatWork = 0;
+	if (m_flowField)
+		m_flowField->reset();
 
 	Int i;
 	for (i=0; i<=LAYER_LAST; i++) {
@@ -4601,6 +4692,11 @@ void Pathfinder::classifyFence( Object *obj, Bool insert )
 	if (didAnything) {
 		m_zoneManager.markZonesDirty();
 		m_zoneManager.updateZonesForModify(m_map, m_layers, cellBounds, m_extent);
+		// GeneralsX @performance Muse 09/12/2026 The fence changed the
+		// ground under any field crossing it (Reforged v5.0.0).
+		markClearanceDirty();
+		if (m_flowField && GXTrace::isFlowFieldEnabled())
+			m_flowField->onDirtyRegion(m_map, m_layers, cellBounds, m_clearance);
 	}
 #endif
 }
@@ -4866,6 +4962,13 @@ void Pathfinder::internal_classifyObjectFootprint( Object *obj, Bool insert )
 	cellBounds.hi.y = REAL_TO_INT_CEIL(bounds.hi.y/PATHFIND_CELL_SIZE_F)+1;
 #else
 	m_zoneManager.updateZonesForModify(m_map, m_layers, cellBounds, m_extent);
+	// GeneralsX @performance Muse 09/12/2026 A structure rose or fell: the
+	// clearance field is stale and every flow field over this ground must
+	// reprice (Reforged v5.0.0). The bounds here are the footprint's own;
+	// the engine widens them by the medial radius itself.
+	markClearanceDirty();
+	if (m_flowField && GXTrace::isFlowFieldEnabled())
+		m_flowField->onDirtyRegion(m_map, m_layers, cellBounds, m_clearance);
 
 	cellBounds.lo.x -= 2;
 	cellBounds.lo.y -= 2;
@@ -5022,6 +5125,184 @@ void Pathfinder::classifyMapCell( Int i, Int j , PathfindCell *cell)
 /**
  * Set up for a new map.
  */
+
+// GeneralsX @performance Muse 09/12/2026 Clearance + road marks (Reforged
+// v5.0.0, GPL-3.0-or-later): the flow field's vehicle wall band and medial
+// charge read a chamfer distance to the nearest impassable cell, and its
+// road discount reads which cells a driven road covers. Both are derived
+// from the classified map, rebuilt when structures change, and counted in
+// cells/frames only.
+
+/// Is this cell one no ground unit can stand in?  Rubble counts as ground: crushers drive over it.
+static Bool clearanceBlocks( const PathfindCell *cell )
+{
+	if (cell == nullptr) return true;
+	PathfindCell::CellType t = cell->getType();
+	return (t != PathfindCell::CELL_CLEAR && t != PathfindCell::CELL_RUBBLE);
+}
+
+/*
+ * A chamfer distance transform, which is two linear passes over the map and no queue at all: the
+ * forward pass carries the distance down and right, the backward pass carries it up and left, and
+ * 5/7 is the integer stand-in for 1 and sqrt(2) that keeps the whole thing in bytes.  A breadth
+ * first search would give the same answer for several times the work.
+ */
+void Pathfinder::buildClearance( void )
+{
+	if (m_clearance == nullptr || m_map == nullptr) return;
+	const Int h = m_extent.hi.y + 1;
+	const Int w = m_extent.hi.x + 1;
+	Int x, y;
+
+	// seed: an impassable cell has no room at all, everything else starts at the ceiling
+	for (x = 0; x < w; x++) {
+		UnsignedByte *col = &m_clearance[x*h];
+		for (y = 0; y < h; y++) {
+			col[y] = clearanceBlocks(&m_map[x][y]) ? 0 : (UnsignedByte)PF_CLEARANCE_MAX;
+		}
+	}
+
+	// the map edge is a wall as far as a body is concerned
+	for (x = 0; x < w; x++) { m_clearance[x*h] = 0; m_clearance[x*h + h-1] = 0; }
+	for (y = 0; y < h; y++) { m_clearance[y] = 0; m_clearance[(w-1)*h + y] = 0; }
+
+	#define CLEAR_RELAX(dst, src, add) \
+		do { Int cand = (Int)(src) + (add); if (cand < (Int)(dst)) (dst) = (UnsignedByte)cand; } while(0)
+
+	for (x = 1; x < w-1; x++) {
+		UnsignedByte *col = &m_clearance[x*h];
+		const UnsignedByte *west = &m_clearance[(x-1)*h];
+		for (y = 1; y < h-1; y++) {
+			if (col[y] == 0) continue;
+			CLEAR_RELAX(col[y], col[y-1], PF_CLEARANCE_ORTHO);
+			CLEAR_RELAX(col[y], west[y], PF_CLEARANCE_ORTHO);
+			CLEAR_RELAX(col[y], west[y-1], PF_CLEARANCE_DIAG);
+			CLEAR_RELAX(col[y], west[y+1], PF_CLEARANCE_DIAG);
+		}
+	}
+	for (x = w-2; x >= 1; x--) {
+		UnsignedByte *col = &m_clearance[x*h];
+		const UnsignedByte *east = &m_clearance[(x+1)*h];
+		for (y = h-2; y >= 1; y--) {
+			if (col[y] == 0) continue;
+			CLEAR_RELAX(col[y], col[y+1], PF_CLEARANCE_ORTHO);
+			CLEAR_RELAX(col[y], east[y], PF_CLEARANCE_ORTHO);
+			CLEAR_RELAX(col[y], east[y+1], PF_CLEARANCE_DIAG);
+			CLEAR_RELAX(col[y], east[y-1], PF_CLEARANCE_DIAG);
+		}
+	}
+	#undef CLEAR_RELAX
+
+	m_clearanceDirty = false;
+	m_clearanceFrame = TheGameLogic ? TheGameLogic->getFrame() : 0;
+}
+
+void Pathfinder::updateClearanceIfDirty( void )
+{
+	if (!m_clearanceDirty || m_clearance == nullptr) return;
+	UnsignedInt now = TheGameLogic->getFrame();
+	if (now - m_clearanceFrame < (UnsignedInt)LOGICFRAMES_PER_SECOND) return;
+	buildClearance();
+}
+
+/*
+ * Stamp the road cells: a cell counts when its centre lies within the driven strip of a road
+ * segment, so the driven strip is the straight segment between each pair of road points. A bridge
+ * deck is another layer and is left unmarked. (Upstream also counts road cells per zone block for
+ * its A* road preference; the flow field reads only the per-cell mark, so the counts are not
+ * carried.)
+ */
+void Pathfinder::stampRoads( void )
+{
+	if (m_map == nullptr)
+		return;
+
+	static const Real ROAD_STAMP_HALF_WIDTH = 4.0f;
+	const Int xLo = m_extent.lo.x > 0 ? m_extent.lo.x : 0;
+	const Int yLo = m_extent.lo.y > 0 ? m_extent.lo.y : 0;
+	const Int xHi = m_extent.hi.x;
+	const Int yHi = m_extent.hi.y;
+	Int x, y;
+
+	if (xHi >= xLo && yHi >= yLo) {
+		for (y = yLo; y <= yHi; ++y) {
+			for (x = xLo; x <= xHi; ++x)
+				m_map[x][y].setRoad(false);
+		}
+	}
+
+	for (MapObject *obj = MapObject::getFirstMapObject(); obj; obj = obj->getNext()) {
+		if (!obj->getFlag(FLAG_ROAD_POINT1))
+			continue;
+		MapObject *next = obj->getNext();
+		if (next == nullptr || !next->getFlag(FLAG_ROAD_POINT2))
+			continue;
+
+		Real halfWidth = ROAD_STAMP_HALF_WIDTH;
+		if (TheTerrainRoads) {
+			TerrainRoadType *road = TheTerrainRoads->findRoad(obj->getName());
+			if (road && road->isBridge()) {
+				obj = next;
+				continue;
+			}
+			if (road) {
+				const Real width = road->getRoadWidth();
+				const Real inTex = road->getRoadWidthInTexture();
+				if (width > 0.0f && inTex > 0.0f)
+					halfWidth = 0.5f * width * inTex;
+			}
+		}
+
+		const Coord3D *a = obj->getLocation();
+		const Coord3D *b = next->getLocation();
+		Real ax = a->x;
+		Real ay = a->y;
+		Real bx = b->x;
+		Real by = b->y;
+		// The renderer nudges a zero-length segment the same way, or the normal is undefined.
+		if (ax == bx && ay == by)
+			bx += 0.25f;
+		const Real abx = bx - ax;
+		const Real aby = by - ay;
+		const Real len2 = abx * abx + aby * aby;
+		if (len2 <= 0.0f) {
+			obj = next;
+			continue;
+		}
+
+		const Real minX = (ax < bx ? ax : bx) - halfWidth;
+		const Real maxX = (ax > bx ? ax : bx) + halfWidth;
+		const Real minY = (ay < by ? ay : by) - halfWidth;
+		const Real maxY = (ay > by ? ay : by) + halfWidth;
+		Int x0 = REAL_TO_INT_FLOOR(minX / PATHFIND_CELL_SIZE_F);
+		Int y0 = REAL_TO_INT_FLOOR(minY / PATHFIND_CELL_SIZE_F);
+		Int x1 = REAL_TO_INT_FLOOR(maxX / PATHFIND_CELL_SIZE_F);
+		Int y1 = REAL_TO_INT_FLOOR(maxY / PATHFIND_CELL_SIZE_F);
+		if (x0 < xLo) x0 = xLo;
+		if (y0 < yLo) y0 = yLo;
+		if (x1 > xHi) x1 = xHi;
+		if (y1 > yHi) y1 = yHi;
+
+		const Real reach2 = halfWidth * halfWidth;
+		for (y = y0; y <= y1; ++y) {
+			for (x = x0; x <= x1; ++x) {
+				const Real px = (x + 0.5f) * PATHFIND_CELL_SIZE_F;
+				const Real py = (y + 0.5f) * PATHFIND_CELL_SIZE_F;
+				Real t = ((px - ax) * abx + (py - ay) * aby) / len2;
+				if (t < 0.0f)
+					t = 0.0f;
+				else if (t > 1.0f)
+					t = 1.0f;
+				const Real dx = px - (ax + t * abx);
+				const Real dy = py - (ay + t * aby);
+				if (dx * dx + dy * dy <= reach2)
+					m_map[x][y].setRoad(true);
+			}
+		}
+		obj = next;
+	}
+}
+
 void Pathfinder::newMap()
 {
 	m_wallHeight = TheAI->getAiData()->m_wallHeight; // may be updated by map.ini.
@@ -5069,6 +5350,31 @@ void Pathfinder::newMap()
 	for( obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
 	{
 		classifyObjectFootprint(obj, true);
+	}
+
+	// GeneralsX @performance Muse 09/12/2026 Flow fields (Reforged v5.0.0):
+	// only now does the map hold the buildings, and clearance is a measure
+	// of the buildings, so clearance, road marks and the field engine are
+	// built last. newMap runs twice for load sequencing; initFromMap resets
+	// the engine, so the second pass simply rebuilds it.
+	if (GXTrace::isFlowFieldEnabled())
+	{
+		delete [] m_clearance;
+		const Int clearanceCells = (m_extent.hi.x + 1) * (m_extent.hi.y + 1);
+		m_clearance = (clearanceCells > 0) ? MSGNEW("PathfindClearance") UnsignedByte[clearanceCells] : nullptr;
+		if (m_clearance)
+			memset(m_clearance, 0, clearanceCells * sizeof(UnsignedByte));
+		m_clearanceDirty = true;
+		m_clearanceFrame = 0;
+		buildClearance();
+		stampRoads();
+		if (m_flowField)
+		{
+			m_flowField->initFromMap(m_map, m_layers, m_extent, m_clearance);
+			m_flowStatHits = m_flowField->getCacheHits();
+			m_flowStatMisses = m_flowField->getCacheMisses();
+			m_flowStatWork = m_flowField->getTotalWork();
+		}
 	}
 
 	m_isMapReady = true;
@@ -6333,7 +6639,18 @@ struct Pathfinder::QueueServer
 {
 	Pathfinder *pathfinder;
 	Int served;
-	Bool hasBudget( void ) const { return pathfinder->m_cumulativeCellsAllocated < pathfinder->m_queueCellBudget; }
+	// GeneralsX @performance Muse 09/12/2026 A flow field build is its own
+	// kind of work: a cross-map corridor is ~150 clusters, and a group order
+	// lays out a field for every goal block its formation falls in, which
+	// would all land on the order's frame. The frame stops starting requests
+	// once its clusters are spent; the rest find their fields next frame.
+	// (Reforged v5.0.0 f08197c8.)
+	Bool hasBudget( void ) const
+	{
+		if( pathfinder->m_flowField && pathfinder->m_flowField->getFrameWork() >= FlowFieldEngine::kQueueWorkPerFrame )
+			return FALSE;
+		return pathfinder->m_cumulativeCellsAllocated < pathfinder->m_queueCellBudget;
+	}
 	Bool serve( PathRequestRing &ring )
 	{
 		const Bool done = pathfinder->serveQueuedRequest( ring );
@@ -6384,6 +6701,15 @@ void Pathfinder::processPathfindQueue()
 	//USE_PERF_TIMER(processPathfindQueue)
 	if (!m_isMapReady) {
 		return;
+	}
+	// GeneralsX @performance Muse 09/12/2026 Flow fields (Reforged v5.0.0):
+	// congestion phases and the throttled clearance rebuild open the frame's
+	// field work; refreshStaleFields below rebuilds stale fields in turn
+	// under the same cluster budget the queue spends.
+	if (m_flowField && GXTrace::isFlowFieldEnabled() && TheGameLogic)
+	{
+		updateClearanceIfDirty();
+		m_flowField->updateCongestion(TheGameLogic->getFrame());
 	}
 #ifdef DEBUG_QPF
 #ifdef DEBUG_LOGGING
@@ -6452,13 +6778,22 @@ void Pathfinder::processPathfindQueue()
 	// PATHFIND_DEEP_STEP more, to six at most, and the cell budget still bounds the
 	// frame. Kept at three when logic runs at twice the retail rate: the cap clips a
 	// burst within a frame, which a frame half as long needs no less.
-	enum { PATHFIND_REQUESTS_PER_FRAME = 3, PATHFIND_REQUESTS_PER_FRAME_DEEP = 6 };
-	Int requestCap = PATHFIND_REQUESTS_PER_FRAME;
+	// GeneralsX @performance Muse 09/12/2026 With flow fields ready a served
+	// request is usually a field lookup, not a search, so the request cap
+	// stops being the frame's guard and the cluster budget in hasBudget
+	// takes over (Reforged v5.0.0). Without fields the fitted cap of three
+	// stands exactly as before.
+	enum { PATHFIND_REQUESTS_PER_FRAME = 3, PATHFIND_REQUESTS_PER_FRAME_DEEP = 6, FLOWFIELD_REQUESTS_PER_FRAME = 128 };
+	const Bool flowReady = (m_flowField && GXTrace::isFlowFieldEnabled() && m_flowField->isReady());
+	Int requestCap = flowReady ? FLOWFIELD_REQUESTS_PER_FRAME : PATHFIND_REQUESTS_PER_FRAME;
 	const Int depth = m_humanQueue.depth() + m_computerQueue.depth();
-	if (depth > PATHFIND_DEEP_QUEUE)
-		requestCap += (depth - PATHFIND_DEEP_QUEUE) / PATHFIND_DEEP_STEP;
-	if (requestCap > PATHFIND_REQUESTS_PER_FRAME_DEEP)
-		requestCap = PATHFIND_REQUESTS_PER_FRAME_DEEP;
+	if (!flowReady)
+	{
+		if (depth > PATHFIND_DEEP_QUEUE)
+			requestCap += (depth - PATHFIND_DEEP_QUEUE) / PATHFIND_DEEP_STEP;
+		if (requestCap > PATHFIND_REQUESTS_PER_FRAME_DEEP)
+			requestCap = PATHFIND_REQUESTS_PER_FRAME_DEEP;
+	}
 
 	QueueServer server;
 	server.pathfinder = this;
@@ -6471,6 +6806,23 @@ void Pathfinder::processPathfindQueue()
 		&& m_computerQueue.front() == stoppedOwner;
 	m_queueCellBudget = Pathfinder_queueCellBudget(PATHFIND_CELLS_PER_FRAME, depth, humanWaitsOnComputer);
 	Pathfinder_servePathQueues( m_humanQueue, m_computerQueue, stoppedOwner, requestCap, server );
+	if (m_flowField && GXTrace::isFlowFieldEnabled() && TheGameLogic)
+	{
+		m_flowField->refreshStaleFields(TheGameLogic->getFrame());
+		// GeneralsX @performance Muse 09/12/2026 Fold the engine's counters
+		// into the [GX-PATH] window as deltas: fields built (cache misses),
+		// requests a field answered (cache hits), clusters laid out (work).
+		if (GXTrace::isPerfEnabled())
+		{
+			GXTrace::PathStats &ps = GXTrace::pathStats();
+			ps.flowFields += (long)(m_flowField->getCacheMisses() - m_flowStatMisses);
+			ps.fieldHits += (long)(m_flowField->getCacheHits() - m_flowStatHits);
+			ps.clustersExpanded += (long)(m_flowField->getTotalWork() - m_flowStatWork);
+		}
+		m_flowStatMisses = m_flowField->getCacheMisses();
+		m_flowStatHits = m_flowField->getCacheHits();
+		m_flowStatWork = m_flowField->getTotalWork();
+	}
 	Int pathsFound = server.served;
 	if (pathsFound > 0) {
 		PROFILER_PLOT("PathfindCells", (double)m_cumulativeCellsAllocated);
@@ -6879,6 +7231,164 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
  * Find a short, valid path between given locations.
  * Uses A* algorithm.
  */
+
+// GeneralsX @performance Muse 09/12/2026 Flow-field routing (Reforged
+// v5.0.0 dbecba7b + 8134fbac, GPL-3.0-or-later). A served request becomes
+// a two-node path whose steering computePointOnPath samples from the
+// shared field; anything the field cannot serve returns nullptr here and
+// the classic searches below answer exactly as they did before.
+void Pathfinder::noteFlowCongestion( const Coord3D &pos )
+{
+	if (m_flowField && GXTrace::isFlowFieldEnabled())
+		m_flowField->noteCongestion(pos);
+}
+
+Path *Pathfinder::createFlowFieldPath(
+	const Object *obj,
+	const LocomotorSet &locomotorSet,
+	const Coord3D *from,
+	const Coord3D *to,
+	Bool snapToClosest,
+	Coord3D *adjustedTo
+)
+{
+	if (!m_isMapReady || !m_flowField || !GXTrace::isFlowFieldEnabled() || !m_flowField->isReady() || !from || !to)
+		return nullptr;
+
+	/* A path into a building (enter, garrison, dock, a tunnel mouth, a dozer
+		to its site) is classic A*'s, which walks into the ignored footprint.
+		The flow grid holds every footprint shut, so the goal was moved out
+		of it, and the unit circled the building and barely got in. */
+	if (m_ignoreObstacleID != INVALID_ID)
+		return nullptr;
+
+	const LocomotorSurfaceTypeMask surfaces = locomotorSet.getValidSurfaces();
+	if ((surfaces & (LOCOMOTORSURFACE_GROUND | LOCOMOTORSURFACE_WATER)) == 0)
+		return nullptr;
+	if ((surfaces & LOCOMOTORSURFACE_AIR) && !(surfaces & LOCOMOTORSURFACE_GROUND))
+		return nullptr;
+
+	Coord3D clippedFrom = *from;
+	Coord3D clippedTo = *to;
+	clip(&clippedFrom, &clippedTo);
+
+	PathfindLayerEnum startLayer = obj ? obj->getLayer() : LAYER_GROUND;
+	PathfindLayerEnum goalLayer = TheTerrainLogic ? TheTerrainLogic->getLayerForDestination(&clippedTo) : LAYER_GROUND;
+	if (startLayer == LAYER_WALL || goalLayer == LAYER_WALL)
+		return nullptr;
+
+	ICoord2D startCell, goalCell;
+	worldToCell(&clippedFrom, &startCell);
+	worldToCell(&clippedTo, &goalCell);
+
+	const FlowLocoClass locoClass = FlowFieldEngine::classifyUnit(obj, locomotorSet);
+	const UnsignedInt currentFrame = TheGameLogic ? TheGameLogic->getFrame() : 0;
+
+	ICoord2D nearStart;
+	if (m_flowField->findNearestPassableCell(startCell.x, startCell.y, startLayer, locoClass, 2, nearStart))
+	{
+		if (nearStart.x != startCell.x || nearStart.y != startCell.y)
+		{
+			startCell = nearStart;
+			startLayer = LAYER_GROUND;
+		}
+	}
+
+	// GeneralsX @performance Muse 09/12/2026 Upstream also snaps for a
+	// builder crossing a site under construction (m_ignoreUnderConstruction);
+	// this tree has no such flag - a builder's site is its ignored obstacle,
+	// which the gate above already sends to classic A*.
+	const Bool allowSnap = snapToClosest;
+	ICoord2D nearGoal = goalCell;
+	if (allowSnap)
+	{
+		if (!m_flowField->findNearestPassableCell(goalCell.x, goalCell.y, goalLayer, locoClass, 8, nearGoal, &startCell))
+			return nullptr;
+		if (nearGoal.x != goalCell.x || nearGoal.y != goalCell.y)
+		{
+			goalCell = nearGoal;
+			goalLayer = LAYER_GROUND;
+			clippedTo.x = (static_cast<Real>(goalCell.x) + 0.5f) * PATHFIND_CELL_SIZE_F;
+			clippedTo.y = (static_cast<Real>(goalCell.y) + 0.5f) * PATHFIND_CELL_SIZE_F;
+			if (TheTerrainLogic)
+				clippedTo.z = TheTerrainLogic->getLayerHeight(clippedTo.x, clippedTo.y, goalLayer);
+			if (adjustedTo)
+				*adjustedTo = clippedTo;
+		}
+	}
+
+	ICoord2D anchorGoal = goalCell;
+	if (!m_flowField->ensureReachable(
+		startCell.x,
+		startCell.y,
+		startLayer,
+		goalCell.x,
+		goalCell.y,
+		goalLayer,
+		locoClass,
+		currentFrame,
+		&anchorGoal))
+	{
+		return nullptr;
+	}
+
+	Path *path = newInstance(Path);
+	path->prependNode(&clippedTo, goalLayer);
+	path->prependNode(&clippedFrom, startLayer);
+	path->setFlowFieldInfo(anchorGoal, goalLayer, static_cast<UnsignedByte>(locoClass));
+	path->markOptimized();
+	return path;
+}
+
+Bool Pathfinder::sampleFlowField(
+	const Object *obj,
+	const Coord3D &unitPos,
+	PathfindLayerEnum unitLayer,
+	const Coord3D &exactGoalPos,
+	const ICoord2D &anchorGoal,
+	PathfindLayerEnum goalLayer,
+	UnsignedByte locoClass,
+	ClosestPointOnPathInfo &out,
+	Bool *deferred
+)
+{
+	(void)obj;
+	if (deferred)
+		*deferred = FALSE;
+	if (!m_flowField || !GXTrace::isFlowFieldEnabled() || !m_flowField->isReady())
+		return FALSE;
+
+	// GeneralsX @performance Muse 09/12/2026 Upstream steers each unit at
+	// its assigned lane fraction across the route's width (group lane /
+	// CrowdModel, stage 2 here); until that lands every unit aims at the
+	// field's centerline and the field's congestion costs do the spreading.
+	const Real laneFrac = 0.5f;
+
+	const UnsignedInt currentFrame = TheGameLogic ? TheGameLogic->getFrame() : 0;
+	const FlowSampleResult sample = m_flowField->sampleDirection(
+		unitPos,
+		unitLayer,
+		exactGoalPos,
+		anchorGoal.x,
+		anchorGoal.y,
+		goalLayer,
+		static_cast<FlowLocoClass>(locoClass),
+		currentFrame,
+		laneFrac
+	);
+	if (deferred)
+		*deferred = sample.deferred;
+	if (!sample.valid)
+		return FALSE;
+
+	out.posOnPath = sample.steerPos;
+	out.distAlongPath = sample.distRemaining;
+	out.layer = sample.layer;
+	out.bendDist = sample.bendDist;
+	out.bendCos = sample.bendCos;
+	return TRUE;
+}
+
 Path *Pathfinder::findPath( Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 													 const Coord3D *rawTo)
 {
@@ -6905,6 +7415,12 @@ Path *Pathfinder::findPath( Object *obj, const LocomotorSet& locomotorSet, const
 		return continueFindPath(obj, locomotorSet, TRUE);
 	}
 	dropSuspendedSearch();
+	// GeneralsX @performance Muse 09/12/2026 The shared field answers first;
+	// classic A* below is the fallback for everything it cannot serve.
+	Path *flowPath = createFlowFieldPath(obj, locomotorSet, from, rawTo, FALSE, nullptr);
+	if (flowPath != nullptr) {
+		return flowPath;
+	}
 	if (!clientSafeQuickDoesPathExist(locomotorSet, from, rawTo)) {
 		return nullptr;
 	}
@@ -9444,6 +9960,13 @@ Path *Pathfinder::findClosestPath( Object *obj, const LocomotorSet& locomotorSet
 
 	if (!obj) return nullptr;
 
+	// GeneralsX @performance Muse 09/12/2026 Closest-goal requests snap
+	// through the field the same way (Reforged v5.0.0).
+	Path *flowClosest = createFlowFieldPath(obj, locomotorSet, from, rawTo, TRUE, rawTo);
+	if (flowClosest != nullptr) {
+		return flowClosest;
+	}
+
 	Bool canPathThroughUnits = false;
 	if (obj && obj->getAIUpdateInterface()) {
 		canPathThroughUnits = obj->getAIUpdateInterface()->canPathThroughUnits();
@@ -10523,8 +11046,15 @@ Bool Pathfinder::isGroundPathPassable( Bool isCrusher, const Coord3D& startWorld
 void Pathfinder::changeBridgeState( PathfindLayerEnum layer, Bool repaired)
 {
 	if (m_layers[layer].isUnused()) return;
+	// GeneralsX @performance Muse 09/12/2026 The bridge's cells are reset
+	// below, infos and all, so a stopped search over them is dropped rather
+	// than resumed onto stale cells (Reforged v5.0.0; the v0.3 resume guard
+	// is the second line of defence).
+	dropSuspendedSearch();
 	if (m_layers[layer].setDestroyed(!repaired)) {
 		m_zoneManager.markZonesDirty();
+		if (m_flowField && GXTrace::isFlowFieldEnabled())
+			m_flowField->onBridgeStateChanged(layer, repaired, m_layers);
 	}
 }
 
@@ -11262,6 +11792,22 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 	Int startTimeMS = ::GetTickCount();
 #endif
 	if (originalPath==nullptr) return nullptr;
+	// GeneralsX @performance Muse 09/12/2026 A patch is a fresh route to the
+	// same goal, which is exactly what the field already holds (Reforged
+	// v5.0.0); the cell walk below remains the fallback.
+	if (obj && originalPath->getLastNode()) {
+		Path *flowPatch = createFlowFieldPath(
+			obj,
+			locomotorSet,
+			obj->getPosition(),
+			originalPath->getLastNode()->getPosition(),
+			TRUE,
+			nullptr
+		);
+		if (flowPatch != nullptr) {
+			return flowPatch;
+		}
+	}
 	Bool centerInCell;
 	Int radius;
 	getRadiusAndCenter(obj, radius, centerInCell);
@@ -12181,4 +12727,25 @@ void Pathfinder::loadPostProcess()
 	m_search.closestCell = nullptr;
 	m_search.credited = 0;
 	m_queueOwnerID = INVALID_ID;
+	// GeneralsX @performance Muse 09/12/2026 Flow fields are derived state,
+	// never saved: rebuild clearance, road marks and the engine from the
+	// loaded map exactly as newMap does (Reforged v5.0.0).
+	if (m_flowField && GXTrace::isFlowFieldEnabled() && m_map)
+	{
+		if (!m_clearance)
+		{
+			const Int width = m_extent.hi.x + 1;
+			const Int height = m_extent.hi.y + 1;
+			m_clearance = MSGNEW("PathfindClearance") UnsignedByte[width * height];
+			memset(m_clearance, 0, width * height);
+			m_clearanceDirty = true;
+			m_clearanceFrame = 0;
+		}
+		buildClearance();
+		stampRoads();
+		m_flowField->initFromMap(m_map, m_layers, m_extent, m_clearance);
+		m_flowStatHits = m_flowField->getCacheHits();
+		m_flowStatMisses = m_flowField->getCacheMisses();
+		m_flowStatWork = m_flowField->getTotalWork();
+	}
 }
