@@ -148,6 +148,18 @@ bool DX8Wrapper::GetWindowSize(int& outW, int& outH, float& outDensity)
 	return s_getWindowSize && s_getWindowSize(outW, outH, outDensity);
 }
 
+#if defined(__ANDROID__)
+// GeneralsZH-Android-Perf v0.1 governor state (see GxApplyVirtualBackbuffer
+// below); declared here because Pillarbox_Cleanup resets it.
+static int s_gxVbW = 0;			// game/render size the engine sees
+static int s_gxVbH = 0;
+static int s_gxVbBbW = 0;		// window/backbuffer size
+static int s_gxVbBbH = 0;
+static bool s_gxVbGsr = true;
+static int s_gxUserScalePercent = 100;
+static int s_gxGovScalePercent = 100;
+#endif
+
 void DX8Wrapper::Pillarbox_Cleanup()
 {
 	if (s_savedBackbuffer) { s_savedBackbuffer->Release(); s_savedBackbuffer = nullptr; }
@@ -157,6 +169,12 @@ void DX8Wrapper::Pillarbox_Cleanup()
 	if (s_offscreenTex) { s_offscreenTex->Release(); s_offscreenTex = nullptr; }
 	s_pillarboxEnabled = false;
 	s_pillarboxActive = false;
+#if defined(__ANDROID__)
+	// GeneralsZH-Android-Perf v0.1: forget the virtual-backbuffer setup
+	// so a governor step after teardown cannot re-point a dead target.
+	s_gxVbW = 0;
+	s_gxVbH = 0;
+#endif
 }
 
 // GeneralsX @bugfix Android port 08/30/2026 EXPERIMENT, currently PARKED AT
@@ -205,7 +223,59 @@ static int UpscaleModePercent(const char *mode)
 	if (strcmp(mode, "performance") == 0) return 50;
 	return 100;
 }
+
+// GeneralsZH-Android-Perf v0.1: the virtual-backbuffer setup remembered
+// so the frame governor can re-point it at a smaller render size at
+// runtime (d3d8gles_SetVirtualBackbuffer reallocates its target when
+// the size changes and early-outs when it does not, so re-calling it
+// between frames is the supported path). The effective scale is the
+// lower of the launcher's GX_UPSCALE choice and the governor's step:
+// the governor may only ever render fewer pixels than the player
+// asked for, never more.
+
+static int GxEffectiveScalePercent()
+{
+	return s_gxUserScalePercent < s_gxGovScalePercent ? s_gxUserScalePercent : s_gxGovScalePercent;
+}
+
+static void GxApplyVirtualBackbuffer()
+{
+	if (s_gxVbW <= 0 || s_gxVbH <= 0)
+		return;
+	const int percent = GxEffectiveScalePercent();
+	const int scaledW = ((s_gxVbW * percent / 100) & ~1);
+	const int scaledH = ((s_gxVbH * percent / 100) & ~1);
+	const bool smaller = s_gxVbW < s_gxVbBbW || s_gxVbH < s_gxVbBbH || percent < 100;
+	d3d8gles_SetVirtualBackbuffer(smaller ? s_gxVbW : 0, smaller ? s_gxVbH : 0,
+		scaledW, scaledH, s_gxVbGsr ? 1 : 0);
+}
 #endif
+
+void DX8Wrapper::GX_SetRenderScalePercent(int percent)
+{
+#if defined(__ANDROID__)
+	if (percent < 50) percent = 50;
+	if (percent > 100) percent = 100;
+	if (percent == s_gxGovScalePercent)
+		return;
+	s_gxGovScalePercent = percent;
+	GxApplyVirtualBackbuffer();
+	if (s_gxVbW > 0)
+		fprintf(stderr, "[GX-GOV] render scale step %d%% (effective %d%%)\n",
+			s_gxGovScalePercent, GxEffectiveScalePercent());
+#else
+	(void)percent;
+#endif
+}
+
+int DX8Wrapper::GX_GetRenderScalePercent()
+{
+#if defined(__ANDROID__)
+	return GxEffectiveScalePercent();
+#else
+	return 100;
+#endif
+}
 
 bool DX8Wrapper::Pillarbox_Setup(int gameW, int gameH)
 {
@@ -246,7 +316,15 @@ bool DX8Wrapper::Pillarbox_Setup(int gameW, int gameH)
 	if (!d3d8gles_ShouldUseVulkanBackend()) {
 		const char *upscaler = getenv("GX_UPSCALER");
 		const bool gsr = !(upscaler && strcmp(upscaler, "bilinear") == 0);
-		const int percent = UpscaleModePercent(getenv("GX_UPSCALE"));
+		// GeneralsZH-Android-Perf v0.1: remember the setup for the
+		// governor's runtime render-scale steps (GX_SetRenderScalePercent).
+		s_gxVbW = renderW;
+		s_gxVbH = renderH;
+		s_gxVbBbW = bbW;
+		s_gxVbBbH = bbH;
+		s_gxVbGsr = gsr;
+		s_gxUserScalePercent = UpscaleModePercent(getenv("GX_UPSCALE"));
+		const int percent = GxEffectiveScalePercent();
 		const int scaledW = ((renderW * percent / 100) & ~1);
 		const int scaledH = ((renderH * percent / 100) & ~1);
 		const bool smaller = renderW < bbW || renderH < bbH || percent < 100;
@@ -255,6 +333,8 @@ bool DX8Wrapper::Pillarbox_Setup(int gameW, int gameH)
 				renderW, renderH, bbW, bbH, scaledW, scaledH, gsr ? "SGSR" : "bilinear", percent);
 			return false;
 		}
+		s_gxVbW = 0;	// setup failed: governor steps stay inert
+		s_gxVbH = 0;
 	}
 #endif
 

@@ -16,6 +16,7 @@
 
 #include "always.h"
 
+#include <cstdint>
 #include <functional>
 #include <vector>
 
@@ -36,12 +37,16 @@ public:
     FFmpegFile(File *file);
     ~FFmpegFile();
 
-    bool open(File *file);
+    // GeneralsX @bugfix Muse 06/12/2026 Port the Core FFmpegFile API: the Core FFmpegFile.cpp is compiled into this target against this header (Android CI: unknown type name 'OpenMode').
+    enum OpenMode { AllStreams, LoopingAudio };
+    Bool open(File *file, OpenMode mode = AllStreams);
+    Bool rewind();
     void close();
     void setFrameCallback(FFmpegFrameCallback callback) { m_frameCallback = callback; }
     void setUserData(void *user_data) { m_userData = user_data; }
     // Read & decode a packet from the container. Note that we could/should split this step
-    bool decodePacket();
+    // GeneralsX @bugfix Muse 06/12/2026 Match the Core header: decodePacket takes the endOfInput out-param (upstream decodeFrames/receiveFrames refactor); the no-arg declaration here no longer matched either .cpp definition (Android CI run #13).
+    Bool decodePacket(Bool *endOfInput = nullptr);
     // GeneralsX @bugfix 14/06/2026 TRUE end-of-file reached (av_read_frame==AVERROR_EOF),
     // as opposed to a transient decode error. Used to detect a finished one-shot stream.
     bool isAtEof() const { return m_atEof; }
@@ -52,6 +57,7 @@ public:
     int getSizeForSamples(int numSamples) const;
     int getNumChannels() const;
     int getSampleRate() const;
+    int getAudioSampleFormat() const;
     int getBytesPerSample() const;
 
     // Video specific
@@ -73,7 +79,11 @@ private:
     };
 
     static int readPacket(void *opaque, uint8_t *buf, int buf_size);
+    static int64_t seekPacket(void *opaque, int64_t offset, int whence);
     const FFmpegStream *findMatch(int type) const;
+    // GeneralsX @bugfix Muse 06/12/2026 Port the Core header's decodeFrames/receiveFrames declarations (upstream refactor) so both FFmpegFile.cpp copies compile against either header.
+    Bool decodeFrames(FFmpegStream &stream, const AVPacket *packet);
+    Bool receiveFrames(FFmpegStream &stream);
 
     bool m_atEof = false; ///< GeneralsX: true after av_read_frame hit AVERROR_EOF
     FFmpegFrameCallback m_frameCallback = nullptr;
@@ -81,6 +91,7 @@ private:
     AVIOContext *m_avioCtx = nullptr;
     AVPacket *m_packet = nullptr;
     std::vector<FFmpegStream> m_streams;
+    int m_loopingAudioIndex = -1;
     File *m_file = nullptr;
     void *m_userData = nullptr;
 };

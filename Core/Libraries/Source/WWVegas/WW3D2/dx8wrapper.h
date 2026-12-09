@@ -773,6 +773,19 @@ protected:
 	static bool								Pillarbox_Setup(int gameW, int gameH);
 	static void								Pillarbox_Cleanup();
 
+public:
+	// GeneralsZH-Android-Perf v0.1: runtime render-scale for the frame
+	// governor. On the native GLES backend this re-points the virtual
+	// backbuffer at a smaller render size (the HUD still draws at full
+	// resolution after the scene upscale); on DXVK/other platforms it is
+	// a no-op and the getter reports 100. Percent is the governor's own
+	// step -- the effective scale never exceeds the launcher's
+	// GX_UPSCALE choice. Public: the frame governor in W3DDisplay
+	// (GameEngineDevice) drives these from outside DX8Wrapper.
+	static void								GX_SetRenderScalePercent(int percent);
+	static int								GX_GetRenderScalePercent();
+
+protected:
 	static int								ZBias;
 	static float							ZNear;
 	static float							ZFar;
@@ -782,6 +795,7 @@ protected:
 
 	friend void DX8_Assert();
 	friend class WW3D;
+	friend class Renderer;
 	friend class DX8IndexBufferClass;
 	friend class DX8VertexBufferClass;
 };

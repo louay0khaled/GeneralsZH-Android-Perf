@@ -1608,6 +1608,10 @@ void GameLogic::tryStartNewGame( Bool loadingSaveGame )
 					case SLOT_EASY_AI : d.setInt(TheKey_skirmishDifficulty, DIFFICULTY_EASY); break;
 					case SLOT_MED_AI : d.setInt(TheKey_skirmishDifficulty, DIFFICULTY_NORMAL); break;
 					case SLOT_BRUTAL_AI : d.setInt(TheKey_skirmishDifficulty, DIFFICULTY_HARD); break;
+					case SLOT_MAVERICK_AI :
+						d.setInt(TheKey_skirmishDifficulty, DIFFICULTY_HARD);
+						d.setBool(TheKey_skirmishMaverickAI, true);
+						break;
 					default: break;	 // no setting.
 				}
 			}
@@ -3343,6 +3347,13 @@ void GameLogic::friend_awakenUpdateModule(Object* obj, UpdateModulePtr u, Unsign
 	{
 		if (idx < 0 || idx >= m_sleepyUpdates.size())
 		{
+			// GeneralsX @bugfix fbraz3 28/11/2026 During savegame load, UpdateModule::xfer resets m_indexInLogic to -1
+			// until GameLogic::loadPostProcess rebuilds m_sleepyUpdates. Record the wake frame instead of crashing (#239).
+			if (idx == -1 && TheGameState != nullptr && TheGameState->isInLoadGame())
+			{
+				u->friend_setNextCallFrame(whenToWakeUp);
+				return;
+			}
 			RELEASE_CRASH("fatal error! sleepy update module illegal index.");
 			return;
 		}
@@ -4131,6 +4142,10 @@ void GameLogic::update()
 #endif
 
 	LatchRestore<Bool> inUpdateLatch(m_isInUpdate, TRUE);
+	// GeneralsX @performance Android port 08/12/2026 Logic sub-bucket
+	// timing (see GXTrace.h): brackets the whole tick so the frozen-time
+	// early return below still folds the script time it already spent.
+	GXTrace::LogicTickScope gxLogicTickScope;
 #ifdef DO_UNIT_TIMINGS
 	unitTimings();
 #endif
@@ -4189,6 +4204,7 @@ void GameLogic::update()
 
 	// update (execute) scripts
 	{
+		GXTrace::LogicPhaseTimer gxScriptTimer(GXTrace::LOGIC_BUCKET_SCRIPT);
 		TheScriptEngine->UPDATE();
 	}
 	GX_FP_BLAME("ScriptEngine", nullptr, nullptr);
@@ -4276,6 +4292,7 @@ void GameLogic::update()
 
 #ifdef ALLOW_NONSLEEPY_UPDATES
 	{
+		GXTrace::LogicPhaseTimer gxObjectsTimer(GXTrace::LOGIC_BUCKET_OBJECTS);
 		for (std::list<UpdateModulePtr>::const_iterator it = m_normalUpdates.begin(); it != m_normalUpdates.end(); ++it)
 		{
 			UpdateModulePtr u = *it;
@@ -4309,6 +4326,7 @@ void GameLogic::update()
 #endif
 
 	{
+		GXTrace::LogicPhaseTimer gxObjectsTimer(GXTrace::LOGIC_BUCKET_OBJECTS);
 		while (!m_sleepyUpdates.empty())
 		{
 			UpdateModulePtr u = peekSleepyUpdate();
@@ -4364,6 +4382,7 @@ void GameLogic::update()
 
 	// update the Artificial Intelligence system
 	{
+		GXTrace::LogicPhaseTimer gxAiTimer(GXTrace::LOGIC_BUCKET_AI);
 		TheAI->UPDATE();
 	}
 	GX_FP_BLAME("AI", nullptr, nullptr);

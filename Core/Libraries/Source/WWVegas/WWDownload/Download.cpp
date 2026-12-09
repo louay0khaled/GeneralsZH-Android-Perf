@@ -39,7 +39,7 @@
 // GeneralsX @bugfix Android port 16/09/2026 strlcpy is a BSD-ism MinGW's libc
 // does not provide; stringex.h is this project's own portable implementation
 // (Core/Libraries/Source/WWVegas/WWLib), already used elsewhere in WWVegas.
-#include "stringex.h"
+#include "Utility/stringex.h"
 #else
 #include <string.h>
 #define SEVERITY_ERROR 1

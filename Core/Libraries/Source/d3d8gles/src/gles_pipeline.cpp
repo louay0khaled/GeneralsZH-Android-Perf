@@ -2620,10 +2620,16 @@ enum GeneralsXDrawCategory {
 	GX_DRAWCAT_TERRAIN,  // HeightMapRenderObjClass::Render
 	GX_DRAWCAT_SHADOWS,  // W3DProjectedShadowManager::renderShadows
 	GX_DRAWCAT_SKIN,     // DX8SkinFVFCategoryContainer::Render
+	// GeneralsZH-Android-Perf v0.2: Step 0 of the draw-call work splits the
+	// "other" bucket so the next optimization has a measured target.
+	GX_DRAWCAT_TREES,    // DoTrees -- tree render objects
+	GX_DRAWCAT_WATER,    // WaterRenderObjClass::Render
+	GX_DRAWCAT_SMUDGE,   // W3DSmudgeManager::render -- heat distortion
+	GX_DRAWCAT_STENCIL,  // RTS3DScene::flushOccludedObjectsIntoStencil
 	GX_DRAWCAT_COUNT
 };
 static int s_gxDrawCategory = GX_DRAWCAT_OTHER;
-static unsigned s_gxDrawsByCategory[GX_DRAWCAT_COUNT] = {0, 0, 0, 0, 0, 0, 0};
+static unsigned s_gxDrawsByCategory[GX_DRAWCAT_COUNT] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 // GeneralsX @perf Android port 09/05/2026 UI cost buckets, filled by engine
 // code that times itself (see d3d8gles_AddUiTiming's callers). Reported next to
@@ -2635,13 +2641,13 @@ static double s_gxUiTimeUs[3] = {0.0, 0.0, 0.0};
 // -- this layer's state translation plus the GL calls it makes -- and the part of it spent in
 // the glDraw* call alone. Next to the engine's mainScene time ([GX-PERF-DISPLAY]) this says
 // whether a slow frame is the engine walking its scene, this layer, or the driver.
-static double s_gxDrawUsByCategory[GX_DRAWCAT_COUNT] = {0, 0, 0, 0, 0, 0, 0};
+static double s_gxDrawUsByCategory[GX_DRAWCAT_COUNT] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 static double s_gxDrawCallUs = 0.0;
 // The glDraw part per draw source, and split by whether the draw's vertex or index buffer was
 // written just before it (the engine's dynamic ring: map, write, draw). Draws after a write
 // costing far more than the rest would put the time in the driver's handling of freshly written
 // buffers rather than in the draws themselves.
-static double s_gxDrawCallUsByCategory[GX_DRAWCAT_COUNT] = {0, 0, 0, 0, 0, 0, 0};
+static double s_gxDrawCallUsByCategory[GX_DRAWCAT_COUNT] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 static bool s_gxDrawAfterWrite = false;
 // GeneralsX @performance Android port 29/09/2026 Running totals that never reset, read by the
 // engine's scene phase timers ([GX-PERF-SCENE]) as before/after deltas. That splits each scene
@@ -4158,13 +4164,17 @@ void WebGLPipeline::present()
 			{
 				const float f = m_perfFrameCount > 0 ? (float)m_perfFrameCount : 1.0f;
 				fprintf(stderr, "[d3d8gles] perf-draws/frame by source: models=%.1f sorted(particles)=%.1f "
-					"2d-ui=%.1f terrain=%.1f shadows=%.1f skin=%.1f other=%.1f\n",
+					"2d-ui=%.1f terrain=%.1f shadows=%.1f skin=%.1f trees=%.1f water=%.1f smudge=%.1f stencil=%.1f other=%.1f\n",
 					s_gxDrawsByCategory[GX_DRAWCAT_MODELS] / f,
 					s_gxDrawsByCategory[GX_DRAWCAT_SORTED] / f,
 					s_gxDrawsByCategory[GX_DRAWCAT_2D] / f,
 					s_gxDrawsByCategory[GX_DRAWCAT_TERRAIN] / f,
 					s_gxDrawsByCategory[GX_DRAWCAT_SHADOWS] / f,
 					s_gxDrawsByCategory[GX_DRAWCAT_SKIN] / f,
+					s_gxDrawsByCategory[GX_DRAWCAT_TREES] / f,
+					s_gxDrawsByCategory[GX_DRAWCAT_WATER] / f,
+					s_gxDrawsByCategory[GX_DRAWCAT_SMUDGE] / f,
+					s_gxDrawsByCategory[GX_DRAWCAT_STENCIL] / f,
 					s_gxDrawsByCategory[GX_DRAWCAT_OTHER] / f);
 				fprintf(stderr, "[d3d8gles] perf-ui ms/frame: text-raster=%.2f text-texture=%.2f 2d-submit=%.2f\n",
 					s_gxUiTimeUs[0] / 1000.0 / f,
@@ -4180,7 +4190,9 @@ void WebGLPipeline::present()
 					s_gxDrawUsByCategory[GX_DRAWCAT_2D] / 1000.0 / f,
 					s_gxDrawUsByCategory[GX_DRAWCAT_TERRAIN] / 1000.0 / f,
 					(s_gxDrawUsByCategory[GX_DRAWCAT_OTHER] + s_gxDrawUsByCategory[GX_DRAWCAT_SHADOWS] +
-					 s_gxDrawUsByCategory[GX_DRAWCAT_SKIN]) / 1000.0 / f,
+					 s_gxDrawUsByCategory[GX_DRAWCAT_SKIN] + s_gxDrawUsByCategory[GX_DRAWCAT_TREES] +
+					 s_gxDrawUsByCategory[GX_DRAWCAT_WATER] + s_gxDrawUsByCategory[GX_DRAWCAT_SMUDGE] +
+					 s_gxDrawUsByCategory[GX_DRAWCAT_STENCIL]) / 1000.0 / f,
 					d3d8gles_perfUploadUs / 1000.0 / f, d3d8gles_perfUploadCalls / f);
 				fprintf(stderr, "[d3d8gles] perf-gldraw ms/frame: models=%.2f particles=%.2f 2d-ui=%.2f terrain=%.2f other=%.2f | "
 					"after-write draws=%.1f/frame (%.2f ms) other draws=%.1f/frame (%.2f ms)\n",
@@ -4189,7 +4201,9 @@ void WebGLPipeline::present()
 					s_gxDrawCallUsByCategory[GX_DRAWCAT_2D] / 1000.0 / f,
 					s_gxDrawCallUsByCategory[GX_DRAWCAT_TERRAIN] / 1000.0 / f,
 					(s_gxDrawCallUsByCategory[GX_DRAWCAT_OTHER] + s_gxDrawCallUsByCategory[GX_DRAWCAT_SHADOWS] +
-					 s_gxDrawCallUsByCategory[GX_DRAWCAT_SKIN]) / 1000.0 / f,
+					 s_gxDrawCallUsByCategory[GX_DRAWCAT_SKIN] + s_gxDrawCallUsByCategory[GX_DRAWCAT_TREES] +
+					 s_gxDrawCallUsByCategory[GX_DRAWCAT_WATER] + s_gxDrawCallUsByCategory[GX_DRAWCAT_SMUDGE] +
+					 s_gxDrawCallUsByCategory[GX_DRAWCAT_STENCIL]) / 1000.0 / f,
 					s_gxDrawsAfterWrite / f, s_gxDrawCallUsAfterWrite / 1000.0 / f,
 					(m_perfDrawAccum - s_gxDrawsAfterWrite) / f, (s_gxDrawCallUs - s_gxDrawCallUsAfterWrite) / 1000.0 / f);
 				{

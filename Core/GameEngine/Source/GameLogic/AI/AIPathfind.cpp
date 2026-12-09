@@ -27,7 +27,13 @@
 // Author: Michael S. Booth, October 2001
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
+#include <utility>	// std::swap for the zone rebuild table exchange
+
+#include "GXTrace.h"
 #include "GameLogic/AIPathfind.h"
+#include "GameLogic/FlowFieldPathfinder.h"
+#include "Common/MapObject.h"
+#include "GameClient/TerrainRoads.h"
 
 #include "Common/PerfTimer.h"
 #include "Common/Player.h"
@@ -116,8 +122,17 @@ constexpr const UnsignedInt MAX_CELL_COUNT = 500;
 constexpr const UnsignedInt MAX_ADJUSTMENT_CELL_COUNT = 400;
 constexpr const UnsignedInt MAX_SAFE_PATH_CELL_COUNT = 2000;
 
-constexpr const UnsignedInt PATHFIND_CELLS_PER_FRAME = 5000; // Number of cells we will search pathfinding per frame.
-constexpr const UnsignedInt CELL_INFOS_TO_ALLOCATE = 30000;
+// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2 (GPL-3.0-or-later):
+// the 5000-cell budget was fitted at 30 logic frames a second; logic running faster than
+// retail divides it by the ratio, so the queue searches the same 150,000 cells a second
+// and a shorter frame spends proportionally less time. 30Hz: 5000; 60Hz: 2500.
+constexpr const UnsignedInt LOGICFRAMES_PER_RETAIL_FRAME = LOGICFRAMES_PER_SECOND / 30;
+constexpr const UnsignedInt PATHFIND_CELLS_PER_FRAME = 5000 / LOGICFRAMES_PER_RETAIL_FRAME; // Number of cells we will search pathfinding per frame.
+// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2: A* open+closed sets
+// draw from this pool; running dry aborts the search after burning the time. Retail 30000
+// was sized for 2003 memory - a long detour around a mountain on a large map can need
+// more. 48 bytes each, so this is ~7 MB.
+constexpr const UnsignedInt CELL_INFOS_TO_ALLOCATE = 150000;
 
 //-----------------------------------------------------------------------------------
 PathNode::PathNode() :
@@ -249,10 +264,16 @@ m_path(nullptr),
 m_pathTail(nullptr),
 m_isOptimized(FALSE),
 m_blockedByAlly(FALSE),
+m_isPartial(FALSE),
+m_isFlowFieldPath(FALSE),
+m_flowGoalLayer(LAYER_GROUND),
+m_flowLocoClass(0),
 m_cpopRecentStart(nullptr),
 m_cpopCountdown(MAX_CPOP),
 m_cpopValid(FALSE)
 {
+	m_flowAnchorGoal.x = 0;
+	m_flowAnchorGoal.y = 0;
 	m_cpopIn.zero();
 	m_cpopOut.distAlongPath=0;
 	m_cpopOut.layer = LAYER_GROUND;
@@ -284,9 +305,30 @@ void Path::crc( Xfer *xfer )
 void Path::xfer( Xfer *xfer )
 {
   // version
-  XferVersion currentVersion = 1;
+  // GeneralsX @performance Muse 09/12/2026 Version 2 adds m_isPartial so a
+  // loaded partial path still schedules its continuation search. Version 3
+  // adds the flow-field steering metadata (anchor goal cell, goal layer,
+  // locomotor class) so a loaded flow path keeps sampling its field.
+  XferVersion currentVersion = 3;
   XferVersion version = currentVersion;
   xfer->xferVersion( &version, currentVersion );
+
+	if (version >= 2) {
+		xfer->xferBool( &m_isPartial );
+	}
+	if (version >= 3) {
+		xfer->xferBool( &m_isFlowFieldPath );
+		xfer->xferInt( &m_flowAnchorGoal.x );
+		xfer->xferInt( &m_flowAnchorGoal.y );
+		xfer->xferUser( &m_flowGoalLayer, sizeof(m_flowGoalLayer) );
+		xfer->xferUnsignedByte( &m_flowLocoClass );
+	} else if (xfer->getXferMode() == XFER_LOAD) {
+		m_isFlowFieldPath = FALSE;
+		m_flowAnchorGoal.x = 0;
+		m_flowAnchorGoal.y = 0;
+		m_flowGoalLayer = LAYER_GROUND;
+		m_flowLocoClass = 0;
+	}
 
 	PathNode *node = m_path;
 	Int count = 0;
@@ -775,6 +817,57 @@ void Path::computePointOnPath(
 		m_cpopValid = false;
 		return;
 	}
+	// GeneralsX @performance Muse 09/12/2026 Flow-field steering (Reforged
+	// v5.0.0): a flow path's two nodes say nothing about the route, so the
+	// shared field answers instead of the segment walk below. The last
+	// sample is reused while the unit drives a fraction of a cell (the
+	// field's answer cannot move that fast), and a sample deferred to a
+	// later frame's build budget keeps the last steer point rather than
+	// falling through to the straight line the two nodes would give.
+	if (m_isFlowFieldPath && m_pathTail != nullptr && TheAI && TheAI->pathfinder())
+	{
+		if (m_cpopValid && m_cpopCountdown > 0 && m_cpopOut.distAlongPath > PATHFIND_CELL_SIZE_F * 3.0f)
+		{
+			const Real dx = pos.x - m_cpopIn.x;
+			const Real dy = pos.y - m_cpopIn.y;
+			const Real dSq = dx * dx + dy * dy;
+			const Real kFlowReuseDist = PATHFIND_CELL_SIZE_F * 0.6f;
+			if (dSq < kFlowReuseDist * kFlowReuseDist)
+			{
+				out = m_cpopOut;
+				out.distAlongPath -= (Real)sqrt(dSq);
+				if (out.distAlongPath < 0.0f)
+					out.distAlongPath = 0.0f;
+				--m_cpopCountdown;
+				return;
+			}
+		}
+		const PathfindLayerEnum unitLayer = obj ? obj->getLayer() : m_path->getLayer();
+		Bool deferred = FALSE;
+		if (TheAI->pathfinder()->sampleFlowField(
+			obj,
+			pos,
+			unitLayer,
+			*m_pathTail->getPosition(),
+			m_flowAnchorGoal,
+			m_flowGoalLayer,
+			m_flowLocoClass,
+			out,
+			&deferred))
+		{
+			m_cpopIn = pos;
+			m_cpopOut = out;
+			m_cpopValid = TRUE;
+			m_cpopCountdown = 3;
+			return;
+		}
+		// its field is built on a later frame: keep driving at the last point the field gave
+		if (deferred && m_cpopValid)
+		{
+			out = m_cpopOut;
+			return;
+		}
+	}
 	out.layer = m_path->getLayer();
 
 	if (m_cpopValid && m_cpopCountdown>0 && isReallyClose(pos, m_cpopIn))
@@ -783,6 +876,36 @@ void Path::computePointOnPath(
 		m_cpopCountdown--;
 		CRCDEBUG_LOG(("Path::computePointOnPath() end because we're really close"));
 		return;
+	}
+
+	// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2 (GPL-3.0-or-later):
+	// a unit that is driving, not standing, used to miss the cache above every frame and
+	// pay for the whole answer again - in a 530-unit battle that was the single most
+	// expensive thing in the game. The steering point is a node well ahead of the unit,
+	// and half a cell of driving does not move it, so the answer is kept until the unit
+	// has covered that much ground. Near the end of the route, or once the point is close
+	// enough to be driven past, it is worked out every frame as before, so arrival and
+	// corners are exactly what they were. (Reforged also decrements bendDist here; this
+	// tree's ClosestPointOnPathInfo has no bend fields, so there is nothing to adjust.)
+	if (m_cpopValid && m_cpopCountdown>0)
+	{
+		const Real CPOP_REUSE_DRIVEN = PATHFIND_CELL_SIZE_F * 0.5f;
+		const Real CPOP_REUSE_MIN_AHEAD = PATHFIND_CELL_SIZE_F * 2.0f;
+		const Real CPOP_REUSE_MIN_REMAINING = PATHFIND_CELL_SIZE_F * 4.0f;
+		const Real drivenX = pos.x - m_cpopIn.x;
+		const Real drivenY = pos.y - m_cpopIn.y;
+		const Real drivenSqr = drivenX*drivenX + drivenY*drivenY;
+		const Real aheadX = m_cpopOut.posOnPath.x - pos.x;
+		const Real aheadY = m_cpopOut.posOnPath.y - pos.y;
+		if (drivenSqr < sqr(CPOP_REUSE_DRIVEN)
+			&& aheadX*aheadX + aheadY*aheadY > sqr(CPOP_REUSE_MIN_AHEAD)
+			&& m_cpopOut.distAlongPath > CPOP_REUSE_MIN_REMAINING)
+		{
+			out = m_cpopOut;
+			out.distAlongPath -= (Real)sqrt(drivenSqr);
+			m_cpopCountdown--;
+			return;
+		}
 	}
 	m_cpopCountdown = MAX_CPOP;
 
@@ -1107,6 +1230,12 @@ Real Path::computeFlightDistToGoal( const Coord3D *pos, Coord3D& goalPos )
 PathfindCellInfo *PathfindCellInfo::s_infoArray = nullptr;
 PathfindCellInfo *PathfindCellInfo::s_firstFree = nullptr;
 
+// GeneralsX @performance Muse 08/12/2026 Which cell zone slot the game reads
+// (dual-slot zone rebuild, ported from Reforged v4.3.2, GPL-3.0-or-later).
+// Outside the RETAIL_COMPATIBLE_PATHFINDING block below: the zone slots are
+// always compiled in.
+Int PathfindCell::s_zoneSlot = 0;
+
 #if RETAIL_COMPATIBLE_PATHFINDING
 // TheSuperHackers @info This variable is here so the code will run down the retail compatible path till a failure mode is hit
 // The pathfinding will then switch over to the corrected pathfinding code for SH clients
@@ -1289,6 +1418,7 @@ void PathfindCell::reset()
 
 	m_connectsToLayer = LAYER_INVALID;
 	m_layer = LAYER_GROUND;
+	m_road = 0;
 
 }
 
@@ -2028,7 +2158,7 @@ inline Bool PathfindCell::isObstaclePresent(ObjectID objID) const
 /**
  * return true if the obstacle in the cell is KINDOF_CAN_SEE_THROUGHT_STRUCTURE
  */
-inline Bool PathfindCell::isObstacleTransparent() const
+Bool PathfindCell::isObstacleTransparent() const
 {
 #if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
 	if (s_useFixedPathfinding) {
@@ -2044,7 +2174,7 @@ inline Bool PathfindCell::isObstacleTransparent() const
 /**
  * return true if the given obstacle in the cell is a fence.
  */
-inline Bool PathfindCell::isObstacleFence() const
+Bool PathfindCell::isObstacleFence() const
 {
 #if RETAIL_COMPATIBLE_PATHFINDING_ALLOCATION
 	if (s_useFixedPathfinding) {
@@ -2063,9 +2193,30 @@ const Int COST_DIAGONAL = 14;
 const Real COST_TO_DISTANCE_FACTOR = 1.0f/10.0f;
 const Real COST_TO_DISTANCE_FACTOR_SQR = COST_TO_DISTANCE_FACTOR*COST_TO_DISTANCE_FACTOR;
 
+// TheSuperHackers @bugfix Mauller 21/11/2026 Improve distance to goal evaluation.
+// The octile distance uses the same 10/14 movement weights as the grid to prevent distance overestimation.
+// GeneralsZH-Android-Perf @bugfix v0.2 06/12/2026 Hand-port of THS 7a8afad71: our tree keeps the
+// pathfinder in the monolithic AIPathfind.cpp (no PathfindCell.cpp exists here yet),
+// so the cherry-pick could not apply; same logic, same RETAIL_COMPATIBLE_PATHFINDING guard.
+static UnsignedInt octileDistance(const PathfindCell *start, const PathfindCell *finish)
+{
+	DEBUG_ASSERTCRASH(start->hasInfo() && finish->hasInfo(), ("Has to have info."));
+	Int dx = start->getXIndex() - finish->getXIndex();
+	Int dy = start->getYIndex() - finish->getYIndex();
+	if (dx < 0) dx = -dx;
+	if (dy < 0) dy = -dy;
+	Int longest = dx > dy ? dx : dy;
+	Int shortest = dx > dy ? dy : dx;
+
+	return COST_ORTHOGONAL * longest + (COST_DIAGONAL - COST_ORTHOGONAL) * shortest;
+}
+
 UnsignedInt PathfindCell::costToGoal( PathfindCell *goal )
 {
 	DEBUG_ASSERTCRASH(m_info, ("Has to have info."));
+#if RETAIL_COMPATIBLE_PATHFINDING
+	if (!s_useFixedPathfinding)
+	{
 	Int dx = m_info->m_pos.x - goal->getXIndex();
 	Int dy = m_info->m_pos.y - goal->getYIndex();
 #define NO_REAL_DIST
@@ -2085,6 +2236,12 @@ UnsignedInt PathfindCell::costToGoal( PathfindCell *goal )
 
 
 	return cost;
+	}
+	else
+#endif
+	{
+		return octileDistance(this, goal);
+	}
 }
 
 UnsignedInt PathfindCell::costToHierGoal( PathfindCell *goal )
@@ -2094,10 +2251,19 @@ UnsignedInt PathfindCell::costToHierGoal( PathfindCell *goal )
 		DEBUG_CRASH( ("Has to have info.") );
 		return 100000; //...patch hack 1.01
 	}
+#if RETAIL_COMPATIBLE_PATHFINDING
+	if (!s_useFixedPathfinding)
+	{
 	Int dx = m_info->m_pos.x - goal->getXIndex();
 	Int dy = m_info->m_pos.y - goal->getYIndex();
 	Int cost = REAL_TO_INT_FLOOR(COST_ORTHOGONAL*sqrt(dx*dx + dy*dy) + 0.5f);
 	return cost;
+	}
+	else
+#endif
+	{
+		return octileDistance(this, goal);
+	}
 }
 
 UnsignedInt PathfindCell::costSoFar( PathfindCell *parent )
@@ -2313,14 +2479,14 @@ static void flattenZones(zoneStorageType *zoneArray, zoneStorageType *zoneHierar
 #endif
 }
 
-inline void applyZone(PathfindCell &targetCell, const PathfindCell &sourceCell, zoneStorageType *zoneEquivalency, Int sizeOfZE)
+inline void applyZone(PathfindCell &targetCell, const PathfindCell &sourceCell, zoneStorageType *zoneEquivalency, Int sizeOfZE, Int slot)
 {
-	DEBUG_ASSERTCRASH(sourceCell.getZone()!=0, ("Unset source zone."));
-	Int srcZone = zoneEquivalency[sourceCell.getZone()];
-	Int targetZone = zoneEquivalency[targetCell.getZone()];
+	DEBUG_ASSERTCRASH(sourceCell.getZoneIn(slot)!=0, ("Unset source zone."));
+	Int srcZone = zoneEquivalency[sourceCell.getZoneIn(slot)];
+	Int targetZone = zoneEquivalency[targetCell.getZoneIn(slot)];
 
 	if (targetZone == 0) {
-		targetCell.setZone(srcZone);
+		targetCell.setZoneIn(slot, srcZone);
 		return;
 	}
 	if (targetZone == srcZone) {
@@ -2331,12 +2497,12 @@ inline void applyZone(PathfindCell &targetCell, const PathfindCell &sourceCell, 
 }
 
 inline void applyBlockZone(PathfindCell &targetCell, const PathfindCell &sourceCell,
-													 zoneStorageType *zoneEquivalency, Int firstZone, Int sizeOfZE)
+													 zoneStorageType *zoneEquivalency, Int firstZone, Int sizeOfZE, Int slot)
 {
-	DEBUG_ASSERTCRASH(sourceCell.getZone()>=firstZone && sourceCell.getZone()<firstZone+sizeOfZE, ("Memory overrun - FATAL ERROR."));
-	Int srcZone = zoneEquivalency[sourceCell.getZone()-firstZone];
-	DEBUG_ASSERTCRASH(targetCell.getZone()>=firstZone && sourceCell.getZone()<firstZone+sizeOfZE, ("Memory overrun - FATAL ERROR."));
-	Int targetZone = zoneEquivalency[targetCell.getZone()-firstZone];
+	DEBUG_ASSERTCRASH(sourceCell.getZoneIn(slot)>=firstZone && sourceCell.getZoneIn(slot)<firstZone+sizeOfZE, ("Memory overrun - FATAL ERROR."));
+	Int srcZone = zoneEquivalency[sourceCell.getZoneIn(slot)-firstZone];
+	DEBUG_ASSERTCRASH(targetCell.getZoneIn(slot)>=firstZone && sourceCell.getZoneIn(slot)<firstZone+sizeOfZE, ("Memory overrun - FATAL ERROR."));
+	Int targetZone = zoneEquivalency[targetCell.getZoneIn(slot)-firstZone];
 	if (targetZone == srcZone) {
 		return; // already match.
 	}
@@ -2382,17 +2548,17 @@ void ZoneBlock::freeZones()
 
 /* Allocate zone equivalency arrays large enough to hold required entries.  If the arrays are already
 large enough, reuse.  Then calculate terrain equivalencies. */
-void ZoneBlock::blockCalculateZones(PathfindCell **map, PathfindLayer layers[], const IRegion2D &bounds)
+void ZoneBlock::blockCalculateZones(PathfindCell **map, PathfindLayer layers[], const IRegion2D &bounds, Int slot)
 {
 	Int i, j;
 	m_cellOrigin = bounds.lo;
-	UnsignedInt minZone = map[bounds.lo.x][bounds.lo.y].getZone();
+	UnsignedInt minZone = map[bounds.lo.x][bounds.lo.y].getZoneIn(slot);
 	UnsignedInt maxZone = minZone;
 
 	for( j=bounds.lo.y; j<=bounds.hi.y; j++ )	{
 		for( i=bounds.lo.x; i<=bounds.hi.x; i++ )	{
 			PathfindCell *cell = &map[i][j];
-			zoneStorageType zone = cell->getZone();
+			zoneStorageType zone = cell->getZoneIn(slot);
 			if (minZone>zone) minZone=zone;
 			if (maxZone<zone) maxZone=zone;
 		}
@@ -2414,36 +2580,36 @@ void ZoneBlock::blockCalculateZones(PathfindCell **map, PathfindLayer layers[], 
 
 	for( j=bounds.lo.y; j<=bounds.hi.y; j++ )	{
 		for( i=bounds.lo.x; i<=bounds.hi.x; i++ )	{
-			if (i>bounds.lo.x && map[i][j].getZone()!=map[i-1][j].getZone()) {
+			if (i>bounds.lo.x && map[i][j].getZoneIn(slot)!=map[i-1][j].getZoneIn(slot)) {
 
 				if (waterGround(map[i][j], map[i-1][j])) {
-					applyBlockZone(map[i][j], map[i-1][j], m_groundWaterZones, m_firstZone, m_numZones);
+					applyBlockZone(map[i][j], map[i-1][j], m_groundWaterZones, m_firstZone, m_numZones, slot);
 				}
 				if (groundRubble(map[i][j], map[i-1][j])) {
-					applyBlockZone(map[i][j], map[i-1][j], m_groundRubbleZones, m_firstZone, m_numZones);
+					applyBlockZone(map[i][j], map[i-1][j], m_groundRubbleZones, m_firstZone, m_numZones, slot);
 				}
 				if (groundCliff(map[i][j], map[i-1][j])) {
-					applyBlockZone(map[i][j], map[i-1][j], m_groundCliffZones, m_firstZone, m_numZones);
+					applyBlockZone(map[i][j], map[i-1][j], m_groundCliffZones, m_firstZone, m_numZones, slot);
 				}
 				if (crusherGround(map[i][j], map[i-1][j])) {
-					applyBlockZone(map[i][j], map[i-1][j], m_crusherZones, m_firstZone, m_numZones);
+					applyBlockZone(map[i][j], map[i-1][j], m_crusherZones, m_firstZone, m_numZones, slot);
 				}
 			}
-			if (j>bounds.lo.y && map[i][j].getZone()!=map[i][j-1].getZone()) {
+			if (j>bounds.lo.y && map[i][j].getZoneIn(slot)!=map[i][j-1].getZoneIn(slot)) {
 				if (waterGround(map[i][j],map[i][j-1])) {
-					applyBlockZone(map[i][j], map[i][j-1], m_groundWaterZones, m_firstZone, m_numZones);
+					applyBlockZone(map[i][j], map[i][j-1], m_groundWaterZones, m_firstZone, m_numZones, slot);
 				}
 				if (groundRubble(map[i][j], map[i][j-1])) {
-					applyBlockZone(map[i][j], map[i][j-1], m_groundRubbleZones, m_firstZone, m_numZones);
+					applyBlockZone(map[i][j], map[i][j-1], m_groundRubbleZones, m_firstZone, m_numZones, slot);
 				}
 				if (groundCliff(map[i][j],map[i][j-1])) {
-					applyBlockZone(map[i][j], map[i][j-1], m_groundCliffZones, m_firstZone, m_numZones);
+					applyBlockZone(map[i][j], map[i][j-1], m_groundCliffZones, m_firstZone, m_numZones, slot);
 				}
 				if (crusherGround(map[i][j], map[i][j-1])) {
-					applyBlockZone(map[i][j], map[i][j-1], m_crusherZones, m_firstZone, m_numZones);
+					applyBlockZone(map[i][j], map[i][j-1], m_crusherZones, m_firstZone, m_numZones, slot);
 				}
 			}
-			DEBUG_ASSERTCRASH(map[i][j].getZone() != 0, ("Cleared the zone."));
+			DEBUG_ASSERTCRASH(map[i][j].getZoneIn(slot) != 0, ("Cleared the zone."));
 		}
 	}
 
@@ -2558,11 +2724,29 @@ m_zonesAllocated(0)
 {
 	m_zoneBlockExtent.x = 0;
 	m_zoneBlockExtent.y = 0;
+	// GeneralsX @performance Muse 08/12/2026 No zone rebuild in progress at birth.
+	m_build.phase = BUILD_IDLE;
+	m_build.slot = 0;
+	m_build.map = nullptr;
+	m_build.layers = nullptr;
+	m_build.cursor = 0;
+	m_build.maxZone = 0;
+	m_build.zonesAllocated = 0;
+	m_build.groundCliffZones = nullptr;
+	m_build.groundWaterZones = nullptr;
+	m_build.groundRubbleZones = nullptr;
+	m_build.terrainZones = nullptr;
+	m_build.crusherZones = nullptr;
+	m_build.hierarchicalZones = nullptr;
+	m_build.blockOfZoneBlocks = nullptr;
+	m_build.zoneBlocks = nullptr;
+	m_build.numChanged = 0;
 }
 
 PathfindZoneManager::~PathfindZoneManager()
 {
 	freeZones();
+	freeBuildZones();
 	freeBlocks();
 }
 
@@ -2597,6 +2781,14 @@ void PathfindZoneManager::freeBlocks()
 	delete [] m_zoneBlocks;
 	m_zoneBlocks = nullptr;
 
+	delete [] m_build.blockOfZoneBlocks;
+	m_build.blockOfZoneBlocks = nullptr;
+
+	delete [] m_build.zoneBlocks;
+	m_build.zoneBlocks = nullptr;
+
+	m_build.phase = BUILD_IDLE;
+
 	m_zoneBlockExtent.x = 0;
 	m_zoneBlockExtent.y = 0;
 }
@@ -2626,6 +2818,55 @@ void PathfindZoneManager::allocateZones()
 	m_hierarchicalZones = MSGNEW("PathfindZoneInfo") zoneStorageType[m_zonesAllocated];
 }
 
+// GeneralsX @performance Muse 08/12/2026 The zone tables a rebuild in progress
+// writes, apart from the ones the game reads (ported from Reforged v4.3.2,
+// GPL-3.0-or-later). They swap with the live ones when the rebuild finishes.
+void PathfindZoneManager::allocateBuildZones()
+{
+	Rebuild &b = m_build;
+	if (b.zonesAllocated>b.maxZone && b.groundCliffZones!=nullptr) {
+		return;
+	}
+	freeBuildZones();
+
+	if (b.zonesAllocated == 0) {
+		b.zonesAllocated = INITIAL_ZONES;
+	}
+	while (b.zonesAllocated <= b.maxZone) {
+		b.zonesAllocated *= 2;
+	}
+	b.groundCliffZones = MSGNEW("PathfindZoneInfo") zoneStorageType[b.zonesAllocated];
+	b.groundWaterZones = MSGNEW("PathfindZoneInfo") zoneStorageType[b.zonesAllocated];
+	b.groundRubbleZones = MSGNEW("PathfindZoneInfo") zoneStorageType[b.zonesAllocated];
+	b.terrainZones = MSGNEW("PathfindZoneInfo") zoneStorageType[b.zonesAllocated];
+	b.crusherZones = MSGNEW("PathfindZoneInfo") zoneStorageType[b.zonesAllocated];
+	b.hierarchicalZones = MSGNEW("PathfindZoneInfo") zoneStorageType[b.zonesAllocated];
+}
+
+void PathfindZoneManager::freeBuildZones()
+{
+	Rebuild &b = m_build;
+	delete [] b.groundCliffZones;
+	b.groundCliffZones = nullptr;
+
+	delete [] b.groundWaterZones;
+	b.groundWaterZones = nullptr;
+
+	delete [] b.groundRubbleZones;
+	b.groundRubbleZones = nullptr;
+
+	delete [] b.terrainZones;
+	b.terrainZones = nullptr;
+
+	delete [] b.crusherZones;
+	b.crusherZones = nullptr;
+
+	delete [] b.hierarchicalZones;
+	b.hierarchicalZones = nullptr;
+
+	b.zonesAllocated = 0;
+}
+
 /* Allocate zone blocks for hierarchical pathfinding.   */
 void PathfindZoneManager::allocateBlocks(const IRegion2D &globalBounds)
 {
@@ -2640,11 +2881,19 @@ void PathfindZoneManager::allocateBlocks(const IRegion2D &globalBounds)
 	for (i=0; i<m_zoneBlockExtent.x; i++) {
 		m_zoneBlocks[i] = &m_blockOfZoneBlocks[i*(m_zoneBlockExtent.y)];
 	}
+
+	// The blocks a zone rebuild fills while the game reads the ones above.
+	m_build.blockOfZoneBlocks = MSGNEW("PathfindZoneBlocks") ZoneBlock[(m_zoneBlockExtent.x)*(m_zoneBlockExtent.y)];
+	m_build.zoneBlocks = MSGNEW("PathfindZoneBlocks") ZoneBlockP[m_zoneBlockExtent.x];
+	for (i=0; i<m_zoneBlockExtent.x; i++) {
+		m_build.zoneBlocks[i] = &m_build.blockOfZoneBlocks[i*(m_zoneBlockExtent.y)];
+	}
 }
 
 void PathfindZoneManager::reset()  ///< Called when the map is reset.
 {
 	freeZones();
+	freeBuildZones();
 	freeBlocks();
 }
 
@@ -2664,324 +2913,349 @@ void PathfindZoneManager::markZonesDirty()  ///< Called when the zones need to b
 
 /**
  * Calculate zones.  A zone is an area of the same terrain - clear, water or cliff.
- * The utility of zones is that if current location and destination are in the same zone,
+ * The utility of zones is that if current location and destiontion are in the same zone,
  * you can successfully pathfind.
  * If you are a multiple terrain vehicle, like amphibious transport, the lookup is a little more
  * complicated.
+ *
+ * The whole pass at once, the way a map is set up and reclassified.
  */
+// GeneralsX @performance Muse 08/12/2026 Incremental zone rebuild, ported from
+// Reforged v4.3.2 (GPL-3.0-or-later): the pass below is the retail pass in the same
+// order, cut into column slices of about cellBudget cells of work a call. It writes
+// the cells' other zone slot and its own tables and zone blocks, so every query
+// until the last slice reads the zones from before it began, and the last slice
+// swaps the two sets in one go. The budget counts cells, so every machine swaps on
+// the same tick.
 void PathfindZoneManager::calculateZones( PathfindCell **map, PathfindLayer layers[], const IRegion2D &globalBounds )
 {
-#ifdef DEBUG_QPF
-#if defined(DEBUG_LOGGING)
-	__int64 startTime64;
-	static double timeToUpdate = 0.0f;
-	static double averageTimeToUpdate = 0.0f;
-	static Int updateSamples = 0;
-	__int64 endTime64,freq64;
-	QueryPerformanceFrequency((LARGE_INTEGER *)&freq64);
-	QueryPerformanceCounter((LARGE_INTEGER *)&startTime64);
-#endif
-#endif
+	beginRebuild( map, layers, globalBounds );
+	stepRebuild( 0x7fffffff );
+}
 
-	m_maxZone = 1;	// we start using zone 0 as a flag.
-	const Int maxZones=24000;
-	zoneStorageType zoneEquivalency[maxZones];
-	Int i, j;
-	for (i=0; i<maxZones; i++) {
-		zoneEquivalency[i] = i;
+void PathfindZoneManager::beginRebuild( PathfindCell **map, PathfindLayer layers[], const IRegion2D &globalBounds )
+{
+	Rebuild &b = m_build;
+	b.phase = BUILD_RAW;
+	b.slot = 1 - PathfindCell::s_zoneSlot;
+	b.map = map;
+	b.layers = layers;
+	b.bounds = globalBounds;
+	b.xCount = (globalBounds.hi.x-globalBounds.lo.x+1+ZONE_BLOCK_SIZE-1)/ZONE_BLOCK_SIZE;
+	b.yCount = (globalBounds.hi.y-globalBounds.lo.y+1+ZONE_BLOCK_SIZE-1)/ZONE_BLOCK_SIZE;
+	b.cursor = 0;
+	b.maxZone = 1;	// we start using zone 0 as a flag.
+	b.numChanged = 0;
+	// One entry per raw zone id the retail pass allowed (its stack array was 24000).
+	b.equivalency.resize( 24000 );
+	b.collapsed.resize( 24000 );
+	for (Int i=0; i<24000; i++) {
+		b.equivalency[i] = (zoneStorageType)i;
 	}
-	for (i=0; i<=LAYER_LAST; i++) {
-		layers[i].setZone(0);
+	// a structure that changes from here on asks for another pass after this one
+	m_nextFrameToCalculateZones = 0xffffffff;
+}
+
+static IRegion2D zoneBlockBounds( const IRegion2D &globalBounds, Int xBlock, Int yBlock )
+{
+	IRegion2D bounds;
+	bounds.lo.x = globalBounds.lo.x + xBlock*PathfindZoneManager::ZONE_BLOCK_SIZE;
+	bounds.lo.y = globalBounds.lo.y + yBlock*PathfindZoneManager::ZONE_BLOCK_SIZE;
+	bounds.hi.x = bounds.lo.x + PathfindZoneManager::ZONE_BLOCK_SIZE - 1; // bounds are inclusive.
+	bounds.hi.y = bounds.lo.y + PathfindZoneManager::ZONE_BLOCK_SIZE - 1; // bounds are inclusive.
+	if (bounds.hi.x > globalBounds.hi.x) {
+		bounds.hi.x = globalBounds.hi.x;
 	}
+	if (bounds.hi.y > globalBounds.hi.y) {
+		bounds.hi.y = globalBounds.hi.y;
+	}
+	return bounds;
+}
 
-	Int xCount = (globalBounds.hi.x-globalBounds.lo.x+1+ZONE_BLOCK_SIZE-1)/ZONE_BLOCK_SIZE;
-	Int yCount = (globalBounds.hi.y-globalBounds.lo.y+1+ZONE_BLOCK_SIZE-1)/ZONE_BLOCK_SIZE;
-
-	Int xBlock, yBlock;
-	for (xBlock = 0; xBlock<xCount; xBlock++) {
-		for (yBlock=0; yBlock<yCount; yBlock++) {
-			IRegion2D bounds;
-			bounds.lo.x = globalBounds.lo.x + xBlock*ZONE_BLOCK_SIZE;
-			bounds.lo.y = globalBounds.lo.y + yBlock*ZONE_BLOCK_SIZE;
-			bounds.hi.x = bounds.lo.x + ZONE_BLOCK_SIZE - 1; // bounds are inclusive.
-			bounds.hi.y = bounds.lo.y + ZONE_BLOCK_SIZE - 1; // bounds are inclusive.
-			if (bounds.hi.x > globalBounds.hi.x) {
-				bounds.hi.x = globalBounds.hi.x;
-			}
-			if (bounds.hi.y > globalBounds.hi.y) {
-				bounds.hi.y = globalBounds.hi.y;
-			}
+/* Raw zones for one column of zone blocks: runs of one terrain type inside each block. */
+Int PathfindZoneManager::rawZonesForBlockColumn( Int xBlock )
+{
+	Rebuild &b = m_build;
+	const Int s = b.slot;
+	PathfindCell **map = b.map;
+	zoneStorageType *zoneEquivalency = &b.equivalency[0];
+	const Int maxZones = 24000;
+	Int cells = 0;
+	for (Int yBlock=0; yBlock<b.yCount; yBlock++) {
+		const IRegion2D bounds = zoneBlockBounds( b.bounds, xBlock, yBlock );
 #if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-			if (bounds.lo.x>bounds.hi.x || bounds.lo.y>bounds.hi.y) {
-				DEBUG_CRASH(("Incorrect bounds calculation. Logic error, fix me. jba."));
-				continue;
-			}
+		if (bounds.lo.x>bounds.hi.x || bounds.lo.y>bounds.hi.y) {
+			DEBUG_CRASH(("Incorrect bounds calculation. Logic error, fix me. jba."));
+			continue;
+		}
 #endif
-			m_zoneBlocks[xBlock][yBlock].setInteractsWithBridge(false);
-			for( j=bounds.lo.y; j<=bounds.hi.y; j++ )	{
-				for( i=bounds.lo.x; i<=bounds.hi.x; i++ )	{
-					PathfindCell *cell = &map[i][j];
-					cell->setZone(0);
+		ZoneBlock &block = b.zoneBlocks[xBlock][yBlock];
+		block.setInteractsWithBridge(false);
+		for( Int j=bounds.lo.y; j<=bounds.hi.y; j++ )	{
+			for( Int i=bounds.lo.x; i<=bounds.hi.x; i++ )	{
+				PathfindCell *cell = &map[i][j];
+				cell->setZoneIn(s, 0);
 
-					if (i>bounds.lo.x) {
-						if (map[i][j].getType() == map[i-1][j].getType()) {
-							applyZone(map[i][j], map[i-1][j], zoneEquivalency, m_maxZone);
-						}
+				if (i>bounds.lo.x) {
+					if (map[i][j].getType() == map[i-1][j].getType()) {
+						applyZone(map[i][j], map[i-1][j], zoneEquivalency, maxZones, s);
 					}
-					if (j>bounds.lo.y) {
-						if (map[i][j].getType() == map[i][j-1].getType()) {
-							applyZone(map[i][j], map[i][j-1], zoneEquivalency, m_maxZone);
-						}
+				}
+				if (j>bounds.lo.y) {
+					if (map[i][j].getType() == map[i][j-1].getType()) {
+						applyZone(map[i][j], map[i][j-1], zoneEquivalency, maxZones, s);
 					}
-					if (cell->getZone()==0) {
-						cell->setZone(m_maxZone);
-						m_maxZone++;
+				}
+				if (cell->getZoneIn(s)==0) {
+					if ((Int)b.maxZone < maxZones) {
+						cell->setZoneIn(s, (zoneStorageType)b.maxZone);
+						b.maxZone++;
+					}
 #if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-						if (m_maxZone>= maxZones) {
-							DEBUG_CRASH(("Ran out of pathfind zones.  SERIOUS ERROR! jba."));
-							break;
-						}
+					if ((Int)b.maxZone >= maxZones) {
+						DEBUG_CRASH(("Ran out of pathfind zones.  SERIOUS ERROR! jba."));
+						break;
+					}
 #endif
-					}
-					if (cell->getConnectLayer() > LAYER_GROUND) {
- 						m_zoneBlocks[xBlock][yBlock].setInteractsWithBridge(true);
-					}
-
+				}
+				if (cell->getConnectLayer() > LAYER_GROUND) {
+					block.setInteractsWithBridge(true);
 				}
 			}
- 		}
+		}
+		cells += (bounds.hi.x-bounds.lo.x+1) * (bounds.hi.y-bounds.lo.y+1);
 	}
+	return cells;
+}
 
-	Int totalZones = m_maxZone;
+/* Collapse the raw zones into a 1,2,3... sequence, give each layer a zone of its own
+   after them, and lay out the tables the rest of the pass fills. */
+void PathfindZoneManager::collapseRawZones( void )
+{
+	Rebuild &b = m_build;
+	const Int totalZones = (Int)b.maxZone;
+	zoneStorageType *zoneEquivalency = &b.equivalency[0];
+	Int *collapsedZones = &b.collapsed[0];
 
-	// Collapse the zones into a 1,2,3... sequence, removing collapsed zones.
-	m_maxZone = 1;
-	Int collapsedZones[maxZones];
+	b.maxZone = 1;
 	collapsedZones[0] = 0;
-	for (i=1; i<totalZones; i++) {
+	for (Int i=1; i<totalZones; i++) {
 		Int zone = zoneEquivalency[i];
 		if (zone == i) {
-			collapsedZones[i] = m_maxZone;
-			++m_maxZone;
+			collapsedZones[i] = (Int)b.maxZone;
+			++b.maxZone;
 		} else {
 			collapsedZones[i] = collapsedZones[zone];
 		}
 	}
 
-	// Now map the zones in the map back into the collapsed zones.
-	for( j=globalBounds.lo.y; j<=globalBounds.hi.y; j++ ) {
-		for( i=globalBounds.lo.x; i<=globalBounds.hi.x; i++ ) {
-			PathfindCell &cell = map[i][j];
-			cell.setZone(collapsedZones[cell.getZone()]);
-		}
-	}
-	
-	for (i=0; i<=LAYER_LAST; i++) {
-		PathfindLayer &r_thisLayer = layers[i];
-
-		Int zone = collapsedZones[r_thisLayer.getZone()];
-		if (zone == 0) {
-			zone = m_maxZone;
-			m_maxZone++;
-		}
-
-		r_thisLayer.setZone( zone );
-		r_thisLayer.applyZone();
-
-		if (!r_thisLayer.isUnused() && !r_thisLayer.isDestroyed()) {
-			ICoord2D ndx;
-			r_thisLayer.getStartCellIndex(&ndx);
-			setBridge(ndx.x, ndx.y, true);
-			r_thisLayer.getEndCellIndex(&ndx);
-			setBridge(ndx.x, ndx.y, true);
-		}
-	}
-
-	allocateZones();
-
-	for (xBlock=0; xBlock<xCount; xBlock++) {
-		for (yBlock=0; yBlock<yCount; yBlock++) {
-			IRegion2D bounds;
-			bounds.lo.x = globalBounds.lo.x + xBlock*ZONE_BLOCK_SIZE;
-			bounds.lo.y = globalBounds.lo.y + yBlock*ZONE_BLOCK_SIZE;
-			bounds.hi.x = bounds.lo.x + ZONE_BLOCK_SIZE - 1; // bounds are inclusive.
-			bounds.hi.y = bounds.lo.y + ZONE_BLOCK_SIZE - 1; // bounds are inclusive.
-
-			if (bounds.hi.x > globalBounds.hi.x)
-				bounds.hi.x = globalBounds.hi.x;
-
-			if (bounds.hi.y > globalBounds.hi.y)
-				bounds.hi.y = globalBounds.hi.y;
-#if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-			if (bounds.lo.x>bounds.hi.x || bounds.lo.y>bounds.hi.y) {
-				DEBUG_CRASH(("Incorrect bounds calculation. Logic error, fix me. jba."));
-				continue;
+	for (Int i=0; i<=LAYER_LAST; i++) {
+		b.layerZone[i] = (Int)b.maxZone;
+		b.maxZone++;
+		PathfindLayer &layer = b.layers[i];
+		if (!layer.isUnused() && !layer.isDestroyed()) {
+			ICoord2D ends[2];
+			layer.getStartCellIndex(&ends[0]);
+			layer.getEndCellIndex(&ends[1]);
+			for (Int e=0; e<2; ++e) {
+				// Bridges can be off the playable grid, so don't crash. jba.
+				const Int blockX = ends[e].x/ZONE_BLOCK_SIZE;
+				const Int blockY = ends[e].y/ZONE_BLOCK_SIZE;
+				if (blockX>=0 && blockX<m_zoneBlockExtent.x && blockY>=0 && blockY<m_zoneBlockExtent.y) {
+					b.zoneBlocks[blockX][blockY].setInteractsWithBridge(true);
+				}
 			}
-#endif
-			m_zoneBlocks[xBlock][yBlock].blockCalculateZones(map, layers, bounds);
 		}
 	}
 
-	// Determine water/ground equivalent zones, and ground/cliff equivalent zones.
-	for (i=0; i<m_zonesAllocated; i++) {
-		m_groundCliffZones[i] = i;
-		m_groundWaterZones[i] = i;
-		m_groundRubbleZones[i] = i;
-		m_terrainZones[i] = i;
-		m_crusherZones[i] = i;
-		m_hierarchicalZones[i] = i;
+	allocateBuildZones();
+	for (UnsignedInt i=0; i<b.zonesAllocated; i++) {
+		b.groundCliffZones[i] = b.groundWaterZones[i] = b.groundRubbleZones[i] = b.terrainZones[i] =
+			b.crusherZones[i] = b.hierarchicalZones[i] = (zoneStorageType)i;
 	}
+	b.phase = BUILD_COLLAPSE;
+	b.cursor = b.bounds.lo.x;
+}
 
-	for( j=globalBounds.lo.y; j<=globalBounds.hi.y; j++ ) {
-		for( i=globalBounds.lo.x; i<=globalBounds.hi.x; i++ ) {
-			PathfindCell &r_thisCell = map[i][j];
+/* Join the zones across the block edges, column by column: same terrain into the
+   hierarchical table, and each pair a locomotor can cross into its own. A cell
+   holding zone 0 changed after the pass read it and is left out of every pair. */
+void PathfindZoneManager::hierarchyForColumn( Int i )
+{
+	Rebuild &b = m_build;
+	const Int s = b.slot;
+	PathfindCell **map = b.map;
+	const IRegion2D &gb = b.bounds;
+	const Int maxZone = (Int)b.maxZone;
+	for (Int j=gb.lo.y; j<=gb.hi.y; ++j)
+	{
+		PathfindCell &r_thisCell = map[i][j];
+		const zoneStorageType zone = r_thisCell.getZoneIn(s);
+		if (zone == UNINITIALIZED_ZONE)
+			continue;
 
-			if ( (r_thisCell.getConnectLayer() > LAYER_GROUND) &&
-				(r_thisCell.getType() == PathfindCell::CELL_CLEAR) ) {
-				PathfindLayer *layer = layers + r_thisCell.getConnectLayer();
-				resolveZones(r_thisCell.getZone(), layer->getZone(), m_hierarchicalZones, m_maxZone);
-			}
+		if ( (r_thisCell.getConnectLayer() > LAYER_GROUND) &&
+			(r_thisCell.getType() == PathfindCell::CELL_CLEAR) )
+		{
+			resolveZones(zone, b.layerZone[r_thisCell.getConnectLayer()], b.hierarchicalZones, maxZone);
+		}
 
-			if ( i > globalBounds.lo.x && r_thisCell.getZone() != map[i-1][j].getZone() ) {
-				const PathfindCell &r_leftCell = map[i-1][j];
+		const zoneStorageType leftZone = i > gb.lo.x ? map[i-1][j].getZoneIn(s) : zone;
+		if ( leftZone != UNINITIALIZED_ZONE && zone != leftZone )
+		{
+			const PathfindCell &r_leftCell = map[i-1][j];
 
 #if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-				if (r_thisCell.getType() == r_leftCell.getType()) {
-					applyZone(r_thisCell, r_leftCell, m_hierarchicalZones, m_maxZone);
-				}
-				if (waterGround(r_thisCell, r_leftCell)) {
-					applyZone(r_thisCell, r_leftCell, m_groundWaterZones, m_maxZone);
-				}
-				if (groundRubble(r_thisCell, r_leftCell)) {
-					applyZone(r_thisCell, r_leftCell, m_groundRubbleZones, m_maxZone);
-				}
-				if (groundCliff(r_thisCell, r_leftCell)) {
-					applyZone(r_thisCell, r_leftCell, m_groundCliffZones, m_maxZone);
-				}
+			if (r_thisCell.getType() == r_leftCell.getType()) {
+				applyZone(r_thisCell, r_leftCell, b.hierarchicalZones, maxZone, s);
+			}
+			if (waterGround(r_thisCell, r_leftCell)) {
+				applyZone(r_thisCell, r_leftCell, b.groundWaterZones, maxZone, s);
+			}
+			if (groundRubble(r_thisCell, r_leftCell)) {
+				applyZone(r_thisCell, r_leftCell, b.groundRubbleZones, maxZone, s);
+			}
+			if (groundCliff(r_thisCell, r_leftCell)) {
+				applyZone(r_thisCell, r_leftCell, b.groundCliffZones, maxZone, s);
+			}
+			if (terrain(r_thisCell, r_leftCell)) {
+				applyZone(r_thisCell, r_leftCell, b.terrainZones, maxZone, s);
+			}
+			if (crusherGround(r_thisCell, r_leftCell)) {
+				applyZone(r_thisCell, r_leftCell, b.crusherZones, maxZone, s);
+			}
+#else
+			//if this is true, skip all the ones below
+			if (r_thisCell.getType() == r_leftCell.getType())
+				applyZone(r_thisCell, r_leftCell, b.hierarchicalZones, maxZone, s);
+			else {
+				Bool notTerrainOrCrusher = TRUE; // if this is false, skip the if-else-ladder below
+
 				if (terrain(r_thisCell, r_leftCell)) {
-					applyZone(r_thisCell, r_leftCell, m_terrainZones, m_maxZone);
+					applyZone(r_thisCell, r_leftCell, b.terrainZones, maxZone, s);
+					notTerrainOrCrusher = FALSE;
 				}
+
 				if (crusherGround(r_thisCell, r_leftCell)) {
-					applyZone(r_thisCell, r_leftCell, m_crusherZones, m_maxZone);
+					applyZone(r_thisCell, r_leftCell, b.crusherZones, maxZone, s);
+					notTerrainOrCrusher = FALSE;
 				}
-#else
-				//if this is true, skip all the ones below
-				if (r_thisCell.getType() == r_leftCell.getType())
-					applyZone(r_thisCell, r_leftCell, m_hierarchicalZones, m_maxZone);
-				else {
-					Bool notTerrainOrCrusher = TRUE; // if this is false, skip the if-else-ladder below
 
-					if (terrain(r_thisCell, r_leftCell)) {
-						applyZone(r_thisCell, r_leftCell, m_terrainZones, m_maxZone);
-						notTerrainOrCrusher = FALSE;
-					}
-
-					if (crusherGround(r_thisCell, r_leftCell)) {
-						applyZone(r_thisCell, r_leftCell, m_crusherZones, m_maxZone);
-						notTerrainOrCrusher = FALSE;
-					}
-
-					if ( notTerrainOrCrusher ) {
-						if (waterGround(r_thisCell, r_leftCell))
-							applyZone(r_thisCell, r_leftCell, m_groundWaterZones, m_maxZone);
-						else if (groundRubble(r_thisCell, r_leftCell))
-							applyZone(r_thisCell, r_leftCell, m_groundRubbleZones, m_maxZone);
-						else if (groundCliff(r_thisCell, r_leftCell))
-							applyZone(r_thisCell, r_leftCell, m_groundCliffZones, m_maxZone);
-					}
-
+				if ( notTerrainOrCrusher ) {
+					if (waterGround(r_thisCell, r_leftCell))
+						applyZone(r_thisCell, r_leftCell, b.groundWaterZones, maxZone, s);
+					else if (groundRubble(r_thisCell, r_leftCell))
+						applyZone(r_thisCell, r_leftCell, b.groundRubbleZones, maxZone, s);
+					else if (groundCliff(r_thisCell, r_leftCell))
+						applyZone(r_thisCell, r_leftCell, b.groundCliffZones, maxZone, s);
 				}
-#endif
-
 			}
+#endif
+		}
 
-			if (j>globalBounds.lo.y && r_thisCell.getZone()!=map[i][j-1].getZone()) {
-				const PathfindCell &r_topCell = map[i][j-1];
+		const zoneStorageType topZone = j > gb.lo.y ? map[i][j-1].getZoneIn(s) : zone;
+		if ( topZone != UNINITIALIZED_ZONE && zone != topZone )
+		{
+			const PathfindCell &r_topCell = map[i][j-1];
 
 #if RTS_GENERALS && RETAIL_COMPATIBLE_PATHFINDING
-				if (r_thisCell.getType() == r_topCell.getType()) {
-					applyZone(r_thisCell, r_topCell, m_hierarchicalZones, m_maxZone);
-				}
-				if (waterGround(r_thisCell, r_topCell)) {
-					applyZone(r_thisCell, r_topCell, m_groundWaterZones, m_maxZone);
-				}
-				if (groundRubble(r_thisCell, r_topCell)) {
-					applyZone(r_thisCell, r_topCell, m_groundRubbleZones, m_maxZone);
-				}
-				if (groundCliff(r_thisCell, r_topCell)) {
-					applyZone(r_thisCell, r_topCell, m_groundCliffZones, m_maxZone);
-				}
-				if (terrain(r_thisCell, r_topCell)) {
-					applyZone(r_thisCell, r_topCell, m_terrainZones, m_maxZone);
-				}
-				if (crusherGround(r_thisCell, r_topCell)) {
-					applyZone(r_thisCell, r_topCell, m_crusherZones, m_maxZone);
-				}
-#else
-				//if this is true, skip all the ones below
-				if (r_thisCell.getType() == r_topCell.getType())
-					applyZone(r_thisCell, r_topCell, m_hierarchicalZones, m_maxZone);
-				else {
-					Bool notTerrainOrCrusher = TRUE; // if this is false, skip the if-else-ladder below
-
-					if (terrain(r_thisCell, r_topCell)) {
-						applyZone(r_thisCell, r_topCell, m_terrainZones, m_maxZone);
-						notTerrainOrCrusher = FALSE;
-					}
-
-					if (crusherGround(r_thisCell, r_topCell)) {
-						applyZone(r_thisCell, r_topCell, m_crusherZones, m_maxZone);
-						notTerrainOrCrusher = FALSE;
-					}
-
-					if (notTerrainOrCrusher) {
-						if (waterGround(r_thisCell, r_topCell))
-							applyZone(r_thisCell, r_topCell, m_groundWaterZones, m_maxZone);
-						else if (groundRubble(r_thisCell, r_topCell))
-							applyZone(r_thisCell, r_topCell, m_groundRubbleZones, m_maxZone);
-						else if (groundCliff(r_thisCell, r_topCell))
-							applyZone(r_thisCell, r_topCell, m_groundCliffZones, m_maxZone);
-					}
-
-				}
-#endif
-
+			if (r_thisCell.getType() == r_topCell.getType()) {
+				applyZone(r_thisCell, r_topCell, b.hierarchicalZones, maxZone, s);
 			}
+			if (waterGround(r_thisCell, r_topCell)) {
+				applyZone(r_thisCell, r_topCell, b.groundWaterZones, maxZone, s);
+			}
+			if (groundRubble(r_thisCell, r_topCell)) {
+				applyZone(r_thisCell, r_topCell, b.groundRubbleZones, maxZone, s);
+			}
+			if (groundCliff(r_thisCell, r_topCell)) {
+				applyZone(r_thisCell, r_topCell, b.groundCliffZones, maxZone, s);
+			}
+			if (terrain(r_thisCell, r_topCell)) {
+				applyZone(r_thisCell, r_topCell, b.terrainZones, maxZone, s);
+			}
+			if (crusherGround(r_thisCell, r_topCell)) {
+				applyZone(r_thisCell, r_topCell, b.crusherZones, maxZone, s);
+			}
+#else
+			//if this is true, skip all the ones below
+			if (r_thisCell.getType() == r_topCell.getType())
+				applyZone(r_thisCell, r_topCell, b.hierarchicalZones, maxZone, s);
+			else {
+				Bool notTerrainOrCrusher = TRUE; // if this is false, skip the if-else-ladder below
 
+				if (terrain(r_thisCell, r_topCell)) {
+					applyZone(r_thisCell, r_topCell, b.terrainZones, maxZone, s);
+					notTerrainOrCrusher = FALSE;
+				}
+
+				if (crusherGround(r_thisCell, r_topCell)) {
+					applyZone(r_thisCell, r_topCell, b.crusherZones, maxZone, s);
+					notTerrainOrCrusher = FALSE;
+				}
+
+				if (notTerrainOrCrusher) {
+					if (waterGround(r_thisCell, r_topCell))
+						applyZone(r_thisCell, r_topCell, b.groundWaterZones, maxZone, s);
+					else if (groundRubble(r_thisCell, r_topCell))
+						applyZone(r_thisCell, r_topCell, b.groundRubbleZones, maxZone, s);
+					else if (groundCliff(r_thisCell, r_topCell))
+						applyZone(r_thisCell, r_topCell, b.groundCliffZones, maxZone, s);
+				}
+			}
+#endif
 		}
 	}
+}
 
+/* Flatten the tables, then put the new zones in place of the old all at once. */
+void PathfindZoneManager::finishRebuild( void )
+{
+	Rebuild &b = m_build;
+	Int i;
 	//FLATTEN HIERARCHICAL ZONES
-	for (i=1; i<m_maxZone; i++) {
-		Int zone = m_hierarchicalZones[i];
-		m_hierarchicalZones[i] = m_hierarchicalZones[zone];
+	for (i=1; i<(Int)b.maxZone; i++) {
+		Int zone = b.hierarchicalZones[i];
+		b.hierarchicalZones[i] = b.hierarchicalZones[zone];
 	}
 
 	//THIS BLOCK IS 20%
-	flattenZones(m_groundCliffZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_groundWaterZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_groundRubbleZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_terrainZones, m_hierarchicalZones, m_maxZone);
-	flattenZones(m_crusherZones, m_hierarchicalZones, m_maxZone);
+	flattenZones(b.groundCliffZones, b.hierarchicalZones, (Int)b.maxZone);
+	flattenZones(b.groundWaterZones, b.hierarchicalZones, (Int)b.maxZone);
+	flattenZones(b.groundRubbleZones, b.hierarchicalZones, (Int)b.maxZone);
+	flattenZones(b.terrainZones, b.hierarchicalZones, (Int)b.maxZone);
+	flattenZones(b.crusherZones, b.hierarchicalZones, (Int)b.maxZone);
 
-#ifdef DEBUG_QPF
-#if defined(DEBUG_LOGGING)
-	QueryPerformanceCounter((LARGE_INTEGER *)&endTime64);
-	timeToUpdate = ((double)(endTime64-startTime64) / (double)(freq64));
-
-	if ( updateSamples < 400 ) {
-		averageTimeToUpdate = ((averageTimeToUpdate * updateSamples) + timeToUpdate) / (updateSamples + 1.0f);
-		updateSamples++;
-		DEBUG_LOG(("computing...: %f", averageTimeToUpdate));
+	// The passable marks belong to the last search, not to the zones, and carry over as they always did.
+	Int x, y;
+	for (x=0; x<m_zoneBlockExtent.x; x++) {
+		for (y=0; y<m_zoneBlockExtent.y; y++) {
+			b.zoneBlocks[x][y].setPassable(m_zoneBlocks[x][y].isPassable());
+		}
 	}
-	else if ( updateSamples == 400 ) {
-		DEBUG_LOG((" =============DONE============= Average time to calculate zones: %f", averageTimeToUpdate));
-		DEBUG_LOG(("                                           Percent of baseline : %f", averageTimeToUpdate/0.003335f));
-		updateSamples = 777;
+	std::swap(m_blockOfZoneBlocks, b.blockOfZoneBlocks);
+	std::swap(m_zoneBlocks, b.zoneBlocks);
+	std::swap(m_maxZone, b.maxZone);
+	std::swap(m_zonesAllocated, b.zonesAllocated);
+	std::swap(m_groundCliffZones, b.groundCliffZones);
+	std::swap(m_groundWaterZones, b.groundWaterZones);
+	std::swap(m_groundRubbleZones, b.groundRubbleZones);
+	std::swap(m_terrainZones, b.terrainZones);
+	std::swap(m_crusherZones, b.crusherZones);
+	std::swap(m_hierarchicalZones, b.hierarchicalZones);
+	PathfindCell::s_zoneSlot = b.slot;
+	for (i=0; i<=LAYER_LAST; i++) {
+		b.layers[i].setZone(b.layerZone[i]);
+		b.layers[i].applyZone();
 	}
+	b.phase = BUILD_IDLE;
 
-#endif
-#endif
+	// the structures that changed while the pass ran get what a change gets between passes
+	for (i=0; i<b.numChanged; ++i) {
+		updateZonesForModify(b.map, b.layers, b.changed[i], b.bounds);
+	}
+	b.numChanged = 0;
+
 #if defined(RTS_DEBUG)
 	if (TheGlobalData->m_debugAI == AI_DEBUG_ZONES)
 	{
@@ -2989,8 +3263,10 @@ void PathfindZoneManager::calculateZones( PathfindCell **map, PathfindLayer laye
 		RGBColor color;
 		memset(&color, 0, sizeof(Color));
 		addIcon(nullptr, 0, 0, color);
-		for( j=0; j<globalBounds.hi.y; j++ )	{
-			for( i=0; i<globalBounds.hi.x; i++ )	{
+		PathfindCell **map = b.map;
+		Int j;
+		for( j=0; j<b.bounds.hi.y; j++ )	{
+			for( i=0; i<b.bounds.hi.x; i++ )	{
 				Int zone = map[i][j].getZone();
 				zone = m_hierarchicalZones[zone];
 
@@ -3008,7 +3284,74 @@ void PathfindZoneManager::calculateZones( PathfindCell **map, PathfindLayer laye
 		}
 	}
 #endif
-	m_nextFrameToCalculateZones = 0xffffffff;
+}
+
+Bool PathfindZoneManager::stepRebuild( Int cellBudget )
+{
+	Rebuild &b = m_build;
+	if (b.phase == BUILD_IDLE) {
+		return TRUE;
+	}
+	const IRegion2D &gb = b.bounds;
+	const Int height = gb.hi.y - gb.lo.y + 1;
+	Int spent = 0;
+	Bool swapped = FALSE;
+	while (!swapped && spent < cellBudget)
+	{
+		switch (b.phase)
+		{
+			case BUILD_RAW:
+				spent += rawZonesForBlockColumn( b.cursor );
+				if (++b.cursor == b.xCount) {
+					collapseRawZones();
+				}
+				break;
+
+			case BUILD_COLLAPSE:
+			{
+				// Map the cells' raw zones to the collapsed ones, each cell on its own and down a column,
+				// the way the cells lie in memory: across a row every cell was a cache line of its own.
+				PathfindCell *column = b.map[b.cursor];
+				for (Int j=gb.lo.y; j<=gb.hi.y; ++j) {
+					column[j].setZoneIn(b.slot, (zoneStorageType)b.collapsed[column[j].getZoneIn(b.slot)]);
+				}
+				spent += height;
+				if (++b.cursor > gb.hi.x) {
+					b.phase = BUILD_BLOCKS;
+					b.cursor = 0;
+				}
+				break;
+			}
+
+			case BUILD_BLOCKS:
+			{
+				for (Int yBlock=0; yBlock<b.yCount; yBlock++) {
+					b.zoneBlocks[b.cursor][yBlock].blockCalculateZones(b.map, b.layers, zoneBlockBounds(gb, b.cursor, yBlock), b.slot);
+				}
+				const IRegion2D columnBounds = zoneBlockBounds(gb, b.cursor, 0);
+				spent += (columnBounds.hi.x - columnBounds.lo.x + 1) * height;
+				if (++b.cursor == b.xCount) {
+					b.phase = BUILD_HIERARCHY;
+					b.cursor = gb.lo.x;
+				}
+				break;
+			}
+
+			case BUILD_HIERARCHY:
+				hierarchyForColumn( b.cursor );
+				spent += height;
+				if (++b.cursor > gb.hi.x) {
+					finishRebuild();
+					swapped = TRUE;
+				}
+				break;
+
+			default:
+				b.phase = BUILD_IDLE;
+				return TRUE;
+		}
+	}
+	return swapped;
 }
 
 /**
@@ -3017,6 +3360,22 @@ void PathfindZoneManager::calculateZones( PathfindCell **map, PathfindLayer laye
  */
 void PathfindZoneManager::updateZonesForModify(PathfindCell **map, PathfindLayer layers[], const IRegion2D &structureBounds, const IRegion2D &globalBounds )
 {
+	// A zone rebuild is reading cell types right now. The live zones still take the
+	// change below, and the place is written down so the new zones take it too when
+	// they land, whether the rebuild has read those cells yet or not.
+	if (m_build.phase != BUILD_IDLE)
+	{
+		Rebuild &b = m_build;
+		if (b.numChanged < Rebuild::MAX_CHANGED) {
+			b.changed[b.numChanged++] = structureBounds;
+		} else {
+			IRegion2D &last = b.changed[Rebuild::MAX_CHANGED-1];
+			last.lo.x = MIN(last.lo.x, structureBounds.lo.x);
+			last.lo.y = MIN(last.lo.y, structureBounds.lo.y);
+			last.hi.x = MAX(last.hi.x, structureBounds.hi.x);
+			last.hi.y = MAX(last.hi.y, structureBounds.hi.y);
+		}
+	}
 
 #ifdef DEBUG_QPF
 #if defined(DEBUG_LOGGING)
@@ -4026,8 +4385,10 @@ void PathfindLayer::classifyWallMapCell( Int i, Int j , PathfindCell *cell, Obje
 
 //----------------------- Pathfinder ---------------------------------------
 
-Pathfinder::Pathfinder() :m_map(nullptr)
+Pathfinder::Pathfinder() :m_map(nullptr), m_flowField(nullptr), m_clearance(nullptr),
+	m_clearanceDirty(true), m_clearanceFrame(0), m_flowStatHits(0), m_flowStatMisses(0), m_flowStatWork(0)
 {
+	m_flowField = new FlowFieldEngine();
 	debugPath = nullptr;
 	PathfindCellInfo::allocateCellInfos();
 	reset();
@@ -4035,6 +4396,10 @@ Pathfinder::Pathfinder() :m_map(nullptr)
 
 Pathfinder::~Pathfinder()
 {
+	delete m_flowField;
+	m_flowField = nullptr;
+	delete [] m_clearance;
+	m_clearance = nullptr;
 	PathfindCellInfo::releaseCellInfos();
 }
 
@@ -4048,6 +4413,16 @@ void Pathfinder::reset()
 
 	delete [] m_map;
 	m_map = nullptr;
+
+	delete [] m_clearance;
+	m_clearance = nullptr;
+	m_clearanceDirty = true;
+	m_clearanceFrame = 0;
+	m_flowStatHits = 0;
+	m_flowStatMisses = 0;
+	m_flowStatWork = 0;
+	if (m_flowField)
+		m_flowField->reset();
 
 	Int i;
 	for (i=0; i<=LAYER_LAST; i++) {
@@ -4068,6 +4443,14 @@ void Pathfinder::reset()
 	// pathfind grid cells have not been classified yet
 	m_isMapReady = false;
 	m_cumulativeCellsAllocated = 0;
+	// GeneralsX @performance Muse 08/12/2026 No stopped search survives a reset.
+	m_search.owner = INVALID_ID;
+	m_search.done = FALSE;
+	m_search.claimed = FALSE;
+	m_search.result = nullptr;
+	m_search.credited = 0;
+	m_queueOwnerID = INVALID_ID;
+	m_queueCellBudget = PATHFIND_CELLS_PER_FRAME;
 
 	debugPathPos.x = 0.0f;
 	debugPathPos.y = 0.0f;
@@ -4078,11 +4461,8 @@ void Pathfinder::reset()
 
 	m_frameToShowObstacles = 0;
 
-	for (m_queuePRHead=0; m_queuePRHead<PATHFIND_QUEUE_LEN; m_queuePRHead++) {
-		m_queuedPathfindRequests[m_queuePRHead] = INVALID_ID;
-	}
-	m_queuePRHead = 0;
-	m_queuePRTail = 0;
+	m_humanQueue.clear();
+	m_computerQueue.clear();
 
 	m_numWallPieces = 0;
 	for (i=0; i<MAX_WALL_PIECES; ++i)
@@ -4291,13 +4671,13 @@ void Pathfinder::classifyFence( Object *obj, Bool insert )
  					pos.y = cy;
 					if (m_map[cx][cy].setTypeAsObstacle( obj, true, pos )) {
 						didAnything = true;
- 						m_map[cx][cy].setZone(PathfindZoneManager::UNINITIALIZED_ZONE);
+ 						m_map[cx][cy].clearZone();
 					}
  				}
 				else {
 					if (m_map[cx][cy].removeObstacle(obj)) {
 						didAnything = true;
- 						m_map[cx][cy].setZone(PathfindZoneManager::UNINITIALIZED_ZONE);
+ 						m_map[cx][cy].clearZone();
 					}
 				}
 				if (cellBounds.lo.x>cx) cellBounds.lo.x = cx;
@@ -4312,6 +4692,11 @@ void Pathfinder::classifyFence( Object *obj, Bool insert )
 	if (didAnything) {
 		m_zoneManager.markZonesDirty();
 		m_zoneManager.updateZonesForModify(m_map, m_layers, cellBounds, m_extent);
+		// GeneralsX @performance Muse 09/12/2026 The fence changed the
+		// ground under any field crossing it (Reforged v5.0.0).
+		markClearanceDirty();
+		if (m_flowField && GXTrace::isFlowFieldEnabled())
+			m_flowField->onDirtyRegion(m_map, m_layers, cellBounds, m_clearance);
 	}
 #endif
 }
@@ -4475,12 +4860,12 @@ void Pathfinder::internal_classifyObjectFootprint( Object *obj, Bool insert )
 							pos.x = cx;
 							pos.y = cy;
 							if (m_map[cx][cy].setTypeAsObstacle( obj, false, pos )) {
- 								m_map[cx][cy].setZone(PathfindZoneManager::UNINITIALIZED_ZONE);
+ 								m_map[cx][cy].clearZone();
 							}
 						}
 						else {
 							if (m_map[cx][cy].removeObstacle(obj)) {
- 								m_map[cx][cy].setZone(PathfindZoneManager::UNINITIALIZED_ZONE);
+ 								m_map[cx][cy].clearZone();
 							}
 						}
  						if (cellBounds.lo.x>cx) cellBounds.lo.x = cx;
@@ -4546,12 +4931,12 @@ void Pathfinder::internal_classifyObjectFootprint( Object *obj, Bool insert )
 								pos.x = i;
 								pos.y = j;
 								if (m_map[i][j].setTypeAsObstacle( obj, false, pos )) {
- 									m_map[i][j].setZone(PathfindZoneManager::UNINITIALIZED_ZONE);
+ 									m_map[i][j].clearZone();
 								}
 							}
 							else {
 								if (m_map[i][j].removeObstacle(obj)) {
- 									m_map[i][j].setZone(PathfindZoneManager::UNINITIALIZED_ZONE);
+ 									m_map[i][j].clearZone();
 								}
 							}
  							if (cellBounds.lo.x>i) cellBounds.lo.x = i;
@@ -4577,6 +4962,13 @@ void Pathfinder::internal_classifyObjectFootprint( Object *obj, Bool insert )
 	cellBounds.hi.y = REAL_TO_INT_CEIL(bounds.hi.y/PATHFIND_CELL_SIZE_F)+1;
 #else
 	m_zoneManager.updateZonesForModify(m_map, m_layers, cellBounds, m_extent);
+	// GeneralsX @performance Muse 09/12/2026 A structure rose or fell: the
+	// clearance field is stale and every flow field over this ground must
+	// reprice (Reforged v5.0.0). The bounds here are the footprint's own;
+	// the engine widens them by the medial radius itself.
+	markClearanceDirty();
+	if (m_flowField && GXTrace::isFlowFieldEnabled())
+		m_flowField->onDirtyRegion(m_map, m_layers, cellBounds, m_clearance);
 
 	cellBounds.lo.x -= 2;
 	cellBounds.lo.y -= 2;
@@ -4733,6 +5125,184 @@ void Pathfinder::classifyMapCell( Int i, Int j , PathfindCell *cell)
 /**
  * Set up for a new map.
  */
+
+// GeneralsX @performance Muse 09/12/2026 Clearance + road marks (Reforged
+// v5.0.0, GPL-3.0-or-later): the flow field's vehicle wall band and medial
+// charge read a chamfer distance to the nearest impassable cell, and its
+// road discount reads which cells a driven road covers. Both are derived
+// from the classified map, rebuilt when structures change, and counted in
+// cells/frames only.
+
+/// Is this cell one no ground unit can stand in?  Rubble counts as ground: crushers drive over it.
+static Bool clearanceBlocks( const PathfindCell *cell )
+{
+	if (cell == nullptr) return true;
+	PathfindCell::CellType t = cell->getType();
+	return (t != PathfindCell::CELL_CLEAR && t != PathfindCell::CELL_RUBBLE);
+}
+
+/*
+ * A chamfer distance transform, which is two linear passes over the map and no queue at all: the
+ * forward pass carries the distance down and right, the backward pass carries it up and left, and
+ * 5/7 is the integer stand-in for 1 and sqrt(2) that keeps the whole thing in bytes.  A breadth
+ * first search would give the same answer for several times the work.
+ */
+void Pathfinder::buildClearance( void )
+{
+	if (m_clearance == nullptr || m_map == nullptr) return;
+	const Int h = m_extent.hi.y + 1;
+	const Int w = m_extent.hi.x + 1;
+	Int x, y;
+
+	// seed: an impassable cell has no room at all, everything else starts at the ceiling
+	for (x = 0; x < w; x++) {
+		UnsignedByte *col = &m_clearance[x*h];
+		for (y = 0; y < h; y++) {
+			col[y] = clearanceBlocks(&m_map[x][y]) ? 0 : (UnsignedByte)PF_CLEARANCE_MAX;
+		}
+	}
+
+	// the map edge is a wall as far as a body is concerned
+	for (x = 0; x < w; x++) { m_clearance[x*h] = 0; m_clearance[x*h + h-1] = 0; }
+	for (y = 0; y < h; y++) { m_clearance[y] = 0; m_clearance[(w-1)*h + y] = 0; }
+
+	#define CLEAR_RELAX(dst, src, add) \
+		do { Int cand = (Int)(src) + (add); if (cand < (Int)(dst)) (dst) = (UnsignedByte)cand; } while(0)
+
+	for (x = 1; x < w-1; x++) {
+		UnsignedByte *col = &m_clearance[x*h];
+		const UnsignedByte *west = &m_clearance[(x-1)*h];
+		for (y = 1; y < h-1; y++) {
+			if (col[y] == 0) continue;
+			CLEAR_RELAX(col[y], col[y-1], PF_CLEARANCE_ORTHO);
+			CLEAR_RELAX(col[y], west[y], PF_CLEARANCE_ORTHO);
+			CLEAR_RELAX(col[y], west[y-1], PF_CLEARANCE_DIAG);
+			CLEAR_RELAX(col[y], west[y+1], PF_CLEARANCE_DIAG);
+		}
+	}
+	for (x = w-2; x >= 1; x--) {
+		UnsignedByte *col = &m_clearance[x*h];
+		const UnsignedByte *east = &m_clearance[(x+1)*h];
+		for (y = h-2; y >= 1; y--) {
+			if (col[y] == 0) continue;
+			CLEAR_RELAX(col[y], col[y+1], PF_CLEARANCE_ORTHO);
+			CLEAR_RELAX(col[y], east[y], PF_CLEARANCE_ORTHO);
+			CLEAR_RELAX(col[y], east[y+1], PF_CLEARANCE_DIAG);
+			CLEAR_RELAX(col[y], east[y-1], PF_CLEARANCE_DIAG);
+		}
+	}
+	#undef CLEAR_RELAX
+
+	m_clearanceDirty = false;
+	m_clearanceFrame = TheGameLogic ? TheGameLogic->getFrame() : 0;
+}
+
+void Pathfinder::updateClearanceIfDirty( void )
+{
+	if (!m_clearanceDirty || m_clearance == nullptr) return;
+	UnsignedInt now = TheGameLogic->getFrame();
+	if (now - m_clearanceFrame < (UnsignedInt)LOGICFRAMES_PER_SECOND) return;
+	buildClearance();
+}
+
+/*
+ * Stamp the road cells: a cell counts when its centre lies within the driven strip of a road
+ * segment, so the driven strip is the straight segment between each pair of road points. A bridge
+ * deck is another layer and is left unmarked. (Upstream also counts road cells per zone block for
+ * its A* road preference; the flow field reads only the per-cell mark, so the counts are not
+ * carried.)
+ */
+void Pathfinder::stampRoads( void )
+{
+	if (m_map == nullptr)
+		return;
+
+	static const Real ROAD_STAMP_HALF_WIDTH = 4.0f;
+	const Int xLo = m_extent.lo.x > 0 ? m_extent.lo.x : 0;
+	const Int yLo = m_extent.lo.y > 0 ? m_extent.lo.y : 0;
+	const Int xHi = m_extent.hi.x;
+	const Int yHi = m_extent.hi.y;
+	Int x, y;
+
+	if (xHi >= xLo && yHi >= yLo) {
+		for (y = yLo; y <= yHi; ++y) {
+			for (x = xLo; x <= xHi; ++x)
+				m_map[x][y].setRoad(false);
+		}
+	}
+
+	for (MapObject *obj = MapObject::getFirstMapObject(); obj; obj = obj->getNext()) {
+		if (!obj->getFlag(FLAG_ROAD_POINT1))
+			continue;
+		MapObject *next = obj->getNext();
+		if (next == nullptr || !next->getFlag(FLAG_ROAD_POINT2))
+			continue;
+
+		Real halfWidth = ROAD_STAMP_HALF_WIDTH;
+		if (TheTerrainRoads) {
+			TerrainRoadType *road = TheTerrainRoads->findRoad(obj->getName());
+			if (road && road->isBridge()) {
+				obj = next;
+				continue;
+			}
+			if (road) {
+				const Real width = road->getRoadWidth();
+				const Real inTex = road->getRoadWidthInTexture();
+				if (width > 0.0f && inTex > 0.0f)
+					halfWidth = 0.5f * width * inTex;
+			}
+		}
+
+		const Coord3D *a = obj->getLocation();
+		const Coord3D *b = next->getLocation();
+		Real ax = a->x;
+		Real ay = a->y;
+		Real bx = b->x;
+		Real by = b->y;
+		// The renderer nudges a zero-length segment the same way, or the normal is undefined.
+		if (ax == bx && ay == by)
+			bx += 0.25f;
+		const Real abx = bx - ax;
+		const Real aby = by - ay;
+		const Real len2 = abx * abx + aby * aby;
+		if (len2 <= 0.0f) {
+			obj = next;
+			continue;
+		}
+
+		const Real minX = (ax < bx ? ax : bx) - halfWidth;
+		const Real maxX = (ax > bx ? ax : bx) + halfWidth;
+		const Real minY = (ay < by ? ay : by) - halfWidth;
+		const Real maxY = (ay > by ? ay : by) + halfWidth;
+		Int x0 = REAL_TO_INT_FLOOR(minX / PATHFIND_CELL_SIZE_F);
+		Int y0 = REAL_TO_INT_FLOOR(minY / PATHFIND_CELL_SIZE_F);
+		Int x1 = REAL_TO_INT_FLOOR(maxX / PATHFIND_CELL_SIZE_F);
+		Int y1 = REAL_TO_INT_FLOOR(maxY / PATHFIND_CELL_SIZE_F);
+		if (x0 < xLo) x0 = xLo;
+		if (y0 < yLo) y0 = yLo;
+		if (x1 > xHi) x1 = xHi;
+		if (y1 > yHi) y1 = yHi;
+
+		const Real reach2 = halfWidth * halfWidth;
+		for (y = y0; y <= y1; ++y) {
+			for (x = x0; x <= x1; ++x) {
+				const Real px = (x + 0.5f) * PATHFIND_CELL_SIZE_F;
+				const Real py = (y + 0.5f) * PATHFIND_CELL_SIZE_F;
+				Real t = ((px - ax) * abx + (py - ay) * aby) / len2;
+				if (t < 0.0f)
+					t = 0.0f;
+				else if (t > 1.0f)
+					t = 1.0f;
+				const Real dx = px - (ax + t * abx);
+				const Real dy = py - (ay + t * aby);
+				if (dx * dx + dy * dy <= reach2)
+					m_map[x][y].setRoad(true);
+			}
+		}
+		obj = next;
+	}
+}
+
 void Pathfinder::newMap()
 {
 	m_wallHeight = TheAI->getAiData()->m_wallHeight; // may be updated by map.ini.
@@ -4780,6 +5350,31 @@ void Pathfinder::newMap()
 	for( obj = TheGameLogic->getFirstObject(); obj; obj = obj->getNextObject() )
 	{
 		classifyObjectFootprint(obj, true);
+	}
+
+	// GeneralsX @performance Muse 09/12/2026 Flow fields (Reforged v5.0.0):
+	// only now does the map hold the buildings, and clearance is a measure
+	// of the buildings, so clearance, road marks and the field engine are
+	// built last. newMap runs twice for load sequencing; initFromMap resets
+	// the engine, so the second pass simply rebuilds it.
+	if (GXTrace::isFlowFieldEnabled())
+	{
+		delete [] m_clearance;
+		const Int clearanceCells = (m_extent.hi.x + 1) * (m_extent.hi.y + 1);
+		m_clearance = (clearanceCells > 0) ? MSGNEW("PathfindClearance") UnsignedByte[clearanceCells] : nullptr;
+		if (m_clearance)
+			memset(m_clearance, 0, clearanceCells * sizeof(UnsignedByte));
+		m_clearanceDirty = true;
+		m_clearanceFrame = 0;
+		buildClearance();
+		stampRoads();
+		if (m_flowField)
+		{
+			m_flowField->initFromMap(m_map, m_layers, m_extent, m_clearance);
+			m_flowStatHits = m_flowField->getCacheHits();
+			m_flowStatMisses = m_flowField->getCacheMisses();
+			m_flowStatWork = m_flowField->getTotalWork();
+		}
 	}
 
 	m_isMapReady = true;
@@ -5809,6 +6404,15 @@ Bool Pathfinder::adjustToPossibleDestination(Object *obj, const LocomotorSet& lo
 }
 
 
+/// which line a request waits in: a human player's unit is answered before any computer
+/// player's. The player type is game setup, the same on every machine and in the replay.
+/// Ported from Reforged v4.3.2 (GPL-3.0-or-later).
+static Bool pathRequestIsHuman( const Object *obj )
+{
+	const Player *player = obj ? obj->getControllingPlayer() : nullptr;
+	return player != nullptr && player->getPlayerType() == PLAYER_HUMAN;
+}
+
 /**
  * Queues an object to do a pathfind.
  * It will call the object's ai update->doPathfind() during processPathfindQueue().
@@ -5829,28 +6433,18 @@ Bool Pathfinder::queueForPath(ObjectID id)
 #endif
 
 	/* Check & see if we are already queued. */
-	Int slot = m_queuePRHead;
-	while (slot != m_queuePRTail) {
-		if (m_queuedPathfindRequests[slot] == id) {
-			return true;
-		}
-		slot++;
-		if (slot >= PATHFIND_QUEUE_LEN) {
-			slot = 0;
-		}
+	if (m_humanQueue.contains(id) || m_computerQueue.contains(id)) {
+		return true;
 	}
 
-	// Tail is the first available slot.
-	Int nextSlot = m_queuePRTail+1;
-	if (nextSlot >= PATHFIND_QUEUE_LEN) {
-		nextSlot = 0;
-	}
-	if (nextSlot==m_queuePRHead) {
-		DEBUG_CRASH(("Ran out of pathfind queue slots."));
+	// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2: the request waits
+	// in its player's line; a full line turns the unit away to ask again shortly instead
+	// of crashing (2048 slots make that a backstop, not a path).
+	PathRequestRing &ring = pathRequestIsHuman( TheGameLogic->findObjectByID( id ) ) ? m_humanQueue : m_computerQueue;
+	if (!ring.push( id )) {
+		DEBUG_LOG(("PATHFIND QUEUE FULL: object %d asks again shortly", id));
 		return false;
 	}
-	m_queuedPathfindRequests[m_queuePRTail] = id;
-	m_queuePRTail = nextSlot;
 	return true;
 }
 
@@ -5972,6 +6566,7 @@ void Pathfinder::doDebugIcons() {
  */
 Path *Pathfinder::getAircraftPath( const Object *obj, const Coord3D *to )
 {
+	GXTrace::LogicPathScope gxPathScope;
 	// for now, quick path objects don't pathfind, generally airborne units
 	// build a trivial one-node path containing destination, then avoid buildings.
 	Path *thePath = newInstance(Path);
@@ -6040,12 +6635,81 @@ Path *Pathfinder::getAircraftPath( const Object *obj, const Coord3D *to )
 /**
  * Process some path requests in the pathfind queue.
  */
+struct Pathfinder::QueueServer
+{
+	Pathfinder *pathfinder;
+	Int served;
+	// GeneralsX @performance Muse 09/12/2026 A flow field build is its own
+	// kind of work: a cross-map corridor is ~150 clusters, and a group order
+	// lays out a field for every goal block its formation falls in, which
+	// would all land on the order's frame. The frame stops starting requests
+	// once its clusters are spent; the rest find their fields next frame.
+	// (Reforged v5.0.0 f08197c8.)
+	Bool hasBudget( void ) const
+	{
+		if( pathfinder->m_flowField && pathfinder->m_flowField->getFrameWork() >= FlowFieldEngine::kQueueWorkPerFrame )
+			return FALSE;
+		return pathfinder->m_cumulativeCellsAllocated < pathfinder->m_queueCellBudget;
+	}
+	Bool serve( PathRequestRing &ring )
+	{
+		const Bool done = pathfinder->serveQueuedRequest( ring );
+		if( done )
+			++served;
+		return done;
+	}
+};
+
+/** One unit's turn in the queue: the unit at the head of ring asks for its path. A search
+ * that runs out of the frame's cells stops and returns FALSE, which leaves the unit at
+ * the head to carry the search on next frame.
+ * Ported from Reforged v4.3.2 (GPL-3.0-or-later). */
+Bool Pathfinder::serveQueuedRequest( PathRequestRing &ring )
+{
+	const ObjectID id = ring.front();
+	Object *obj = TheGameLogic->findObjectByID(id);
+	ring.ids[ring.head] = INVALID_ID;
+	m_search.claimed = FALSE;
+	if (obj) {
+		AIUpdateInterface *ai = obj->getAIUpdateInterface();
+		if (ai) {
+			m_queueOwnerID = id;
+			ai->doPathfind(this);
+			m_queueOwnerID = INVALID_ID;
+		}
+	}
+	// GeneralsX @performance Muse 08/12/2026 A search that stopped on the budget
+	// belongs to this unit and keeps it at the head of its line until it ends
+	// (ported from Reforged v4.3.2, GPL-3.0-or-later). One the unit did not claim -
+	// it asked for something else instead - is dropped.
+	if (m_search.owner == id && !m_search.claimed) {
+		dropSuspendedSearch();
+	}
+	if (m_search.owner == id) {
+		ring.ids[ring.head] = id;
+		return FALSE;
+	}
+	return TRUE;
+}
+
 //DECLARE_PERF_TIMER(processPathfindQueue)
 void Pathfinder::processPathfindQueue()
 {
+	// GeneralsX @performance Android port 08/12/2026 Logic sub-bucket
+	// timing: the queue (zone recalculation included) is path time.
+	GXTrace::LogicPathScope gxPathScope;
 	//USE_PERF_TIMER(processPathfindQueue)
 	if (!m_isMapReady) {
 		return;
+	}
+	// GeneralsX @performance Muse 09/12/2026 Flow fields (Reforged v5.0.0):
+	// congestion phases and the throttled clearance rebuild open the frame's
+	// field work; refreshStaleFields below rebuilds stale fields in turn
+	// under the same cluster budget the queue spends.
+	if (m_flowField && GXTrace::isFlowFieldEnabled() && TheGameLogic)
+	{
+		updateClearanceIfDirty();
+		m_flowField->updateCongestion(TheGameLogic->getFrame());
 	}
 #ifdef DEBUG_QPF
 #ifdef DEBUG_LOGGING
@@ -6058,9 +6722,38 @@ void Pathfinder::processPathfindQueue()
 #endif
 #endif
 
-	if (m_zoneManager.needToCalculateZones()) {
-		m_zoneManager.calculateZones(m_map, m_layers, m_extent);
-		return;
+	// GeneralsX @performance Muse 08/12/2026 The zone pass runs in slices of
+	// REBUILD_CELLS_PER_FRAME cells while searches keep using the zones from before
+	// it began; on a map no bigger than the slice the whole pass still lands in the
+	// frame that asked for it and no search runs that frame, as before. When the
+	// new zones swap in mid-rebuild, a stopped search's corridor was picked with the
+	// old zone numbers, so it is dropped and its unit asks again.
+	if (m_zoneManager.isRebuilding() || m_zoneManager.needToCalculateZones()) {
+		const Bool starting = !m_zoneManager.isRebuilding();
+		if (starting) {
+			m_zoneManager.beginRebuild(m_map, m_layers, m_extent);
+		}
+		Bool swapped;
+		if (GXTrace::isPerfEnabled()) {
+			const auto zoneStart = std::chrono::steady_clock::now();
+			swapped = m_zoneManager.stepRebuild(PathfindZoneManager::REBUILD_CELLS_PER_FRAME);
+			const double zoneUs = std::chrono::duration<double, std::micro>(
+				std::chrono::steady_clock::now() - zoneStart).count();
+			GXTrace::PathStats &ps = GXTrace::pathStats();
+			ps.zoneUs += zoneUs;
+			if (zoneUs > ps.zoneMaxUs)
+				ps.zoneMaxUs = zoneUs;
+			if (swapped)
+				++ps.zoneSwaps;
+		} else {
+			swapped = m_zoneManager.stepRebuild(PathfindZoneManager::REBUILD_CELLS_PER_FRAME);
+		}
+		if (swapped) {
+			if (starting) {
+				return;
+			}
+			dropSuspendedSearch();
+		}
 	}
 
 	// Get the current logical extent.
@@ -6076,23 +6769,61 @@ void Pathfinder::processPathfindQueue()
 	m_logicalExtent = bounds;
 
 	m_cumulativeCellsAllocated = 0;	// Number of pathfind cells examined.
-	Int pathsFound = 0;
-	while (m_cumulativeCellsAllocated < PATHFIND_CELLS_PER_FRAME &&
-		m_queuePRTail!=m_queuePRHead) {
-		Object *obj = TheGameLogic->findObjectByID(m_queuedPathfindRequests[m_queuePRHead]);
-		m_queuedPathfindRequests[m_queuePRHead] = INVALID_ID;
-		if (obj) {
-			AIUpdateInterface *ai = obj->getAIUpdateInterface();
-			if (ai) {
-				ai->doPathfind(this);
-				pathsFound++;
-			}
-		}
-		m_queuePRHead = m_queuePRHead+1;
-		if (m_queuePRHead >= PATHFIND_QUEUE_LEN) {
-			m_queuePRHead = 0;
-		}
+	// GeneralsX @performance Muse 08/12/2026 Ported from Reforged v4.3.2 (GPL-3.0-or-later):
+	// the cell budget bounds how much searching a frame does and says nothing about how
+	// many requests it starts, which is where the bursts come from. Three requests a
+	// frame, fitted: faster and drives better than no cap (mean logic frame 1.37ms to
+	// 1.24, blocked unit-frames 7,673 to 7,191 a match); two is a shade faster still and
+	// the movement gives way. Past PATHFIND_DEEP_QUEUE waiting the cap rises by one per
+	// PATHFIND_DEEP_STEP more, to six at most, and the cell budget still bounds the
+	// frame. Kept at three when logic runs at twice the retail rate: the cap clips a
+	// burst within a frame, which a frame half as long needs no less.
+	// GeneralsX @performance Muse 09/12/2026 With flow fields ready a served
+	// request is usually a field lookup, not a search, so the request cap
+	// stops being the frame's guard and the cluster budget in hasBudget
+	// takes over (Reforged v5.0.0). Without fields the fitted cap of three
+	// stands exactly as before.
+	enum { PATHFIND_REQUESTS_PER_FRAME = 3, PATHFIND_REQUESTS_PER_FRAME_DEEP = 6, FLOWFIELD_REQUESTS_PER_FRAME = 128 };
+	const Bool flowReady = (m_flowField && GXTrace::isFlowFieldEnabled() && m_flowField->isReady());
+	Int requestCap = flowReady ? FLOWFIELD_REQUESTS_PER_FRAME : PATHFIND_REQUESTS_PER_FRAME;
+	const Int depth = m_humanQueue.depth() + m_computerQueue.depth();
+	if (!flowReady)
+	{
+		if (depth > PATHFIND_DEEP_QUEUE)
+			requestCap += (depth - PATHFIND_DEEP_QUEUE) / PATHFIND_DEEP_STEP;
+		if (requestCap > PATHFIND_REQUESTS_PER_FRAME_DEEP)
+			requestCap = PATHFIND_REQUESTS_PER_FRAME_DEEP;
 	}
+
+	QueueServer server;
+	server.pathfinder = this;
+	server.served = 0;
+	// GeneralsX @performance Muse 08/12/2026 This frame's search cells grow with
+	// the backlog (Pathfinder_queueCellBudget, capped at twice the base), and the
+	// owner of a stopped search is served its continuation before new requests.
+	const ObjectID stoppedOwner = m_search.done ? INVALID_ID : m_search.owner;
+	const Bool humanWaitsOnComputer = stoppedOwner != INVALID_ID && !m_humanQueue.isEmpty()
+		&& m_computerQueue.front() == stoppedOwner;
+	m_queueCellBudget = Pathfinder_queueCellBudget(PATHFIND_CELLS_PER_FRAME, depth, humanWaitsOnComputer);
+	Pathfinder_servePathQueues( m_humanQueue, m_computerQueue, stoppedOwner, requestCap, server );
+	if (m_flowField && GXTrace::isFlowFieldEnabled() && TheGameLogic)
+	{
+		m_flowField->refreshStaleFields(TheGameLogic->getFrame());
+		// GeneralsX @performance Muse 09/12/2026 Fold the engine's counters
+		// into the [GX-PATH] window as deltas: fields built (cache misses),
+		// requests a field answered (cache hits), clusters laid out (work).
+		if (GXTrace::isPerfEnabled())
+		{
+			GXTrace::PathStats &ps = GXTrace::pathStats();
+			ps.flowFields += (long)(m_flowField->getCacheMisses() - m_flowStatMisses);
+			ps.fieldHits += (long)(m_flowField->getCacheHits() - m_flowStatHits);
+			ps.clustersExpanded += (long)(m_flowField->getTotalWork() - m_flowStatWork);
+		}
+		m_flowStatMisses = m_flowField->getCacheMisses();
+		m_flowStatHits = m_flowField->getCacheHits();
+		m_flowStatWork = m_flowField->getTotalWork();
+	}
+	Int pathsFound = server.served;
 	if (pathsFound > 0) {
 		PROFILER_PLOT("PathfindCells", (double)m_cumulativeCellsAllocated);
 		PROFILER_PLOT("PathfindPaths", (double)pathsFound);
@@ -6500,9 +7231,196 @@ Int Pathfinder::examineNeighboringCells(PathfindCell *parentCell, PathfindCell *
  * Find a short, valid path between given locations.
  * Uses A* algorithm.
  */
+
+// GeneralsX @performance Muse 09/12/2026 Flow-field routing (Reforged
+// v5.0.0 dbecba7b + 8134fbac, GPL-3.0-or-later). A served request becomes
+// a two-node path whose steering computePointOnPath samples from the
+// shared field; anything the field cannot serve returns nullptr here and
+// the classic searches below answer exactly as they did before.
+void Pathfinder::noteFlowCongestion( const Coord3D &pos )
+{
+	if (m_flowField && GXTrace::isFlowFieldEnabled())
+		m_flowField->noteCongestion(pos);
+}
+
+Path *Pathfinder::createFlowFieldPath(
+	const Object *obj,
+	const LocomotorSet &locomotorSet,
+	const Coord3D *from,
+	const Coord3D *to,
+	Bool snapToClosest,
+	Coord3D *adjustedTo
+)
+{
+	if (!m_isMapReady || !m_flowField || !GXTrace::isFlowFieldEnabled() || !m_flowField->isReady() || !from || !to)
+		return nullptr;
+
+	/* A path into a building (enter, garrison, dock, a tunnel mouth, a dozer
+		to its site) is classic A*'s, which walks into the ignored footprint.
+		The flow grid holds every footprint shut, so the goal was moved out
+		of it, and the unit circled the building and barely got in. */
+	if (m_ignoreObstacleID != INVALID_ID)
+		return nullptr;
+
+	const LocomotorSurfaceTypeMask surfaces = locomotorSet.getValidSurfaces();
+	if ((surfaces & (LOCOMOTORSURFACE_GROUND | LOCOMOTORSURFACE_WATER)) == 0)
+		return nullptr;
+	if ((surfaces & LOCOMOTORSURFACE_AIR) && !(surfaces & LOCOMOTORSURFACE_GROUND))
+		return nullptr;
+
+	Coord3D clippedFrom = *from;
+	Coord3D clippedTo = *to;
+	clip(&clippedFrom, &clippedTo);
+
+	PathfindLayerEnum startLayer = obj ? obj->getLayer() : LAYER_GROUND;
+	PathfindLayerEnum goalLayer = TheTerrainLogic ? TheTerrainLogic->getLayerForDestination(&clippedTo) : LAYER_GROUND;
+	if (startLayer == LAYER_WALL || goalLayer == LAYER_WALL)
+		return nullptr;
+
+	ICoord2D startCell, goalCell;
+	worldToCell(&clippedFrom, &startCell);
+	worldToCell(&clippedTo, &goalCell);
+
+	const FlowLocoClass locoClass = FlowFieldEngine::classifyUnit(obj, locomotorSet);
+	const UnsignedInt currentFrame = TheGameLogic ? TheGameLogic->getFrame() : 0;
+
+	ICoord2D nearStart;
+	if (m_flowField->findNearestPassableCell(startCell.x, startCell.y, startLayer, locoClass, 2, nearStart))
+	{
+		if (nearStart.x != startCell.x || nearStart.y != startCell.y)
+		{
+			startCell = nearStart;
+			startLayer = LAYER_GROUND;
+		}
+	}
+
+	// GeneralsX @performance Muse 09/12/2026 Upstream also snaps for a
+	// builder crossing a site under construction (m_ignoreUnderConstruction);
+	// this tree has no such flag - a builder's site is its ignored obstacle,
+	// which the gate above already sends to classic A*.
+	const Bool allowSnap = snapToClosest;
+	ICoord2D nearGoal = goalCell;
+	if (allowSnap)
+	{
+		if (!m_flowField->findNearestPassableCell(goalCell.x, goalCell.y, goalLayer, locoClass, 8, nearGoal, &startCell))
+			return nullptr;
+		if (nearGoal.x != goalCell.x || nearGoal.y != goalCell.y)
+		{
+			goalCell = nearGoal;
+			goalLayer = LAYER_GROUND;
+			clippedTo.x = (static_cast<Real>(goalCell.x) + 0.5f) * PATHFIND_CELL_SIZE_F;
+			clippedTo.y = (static_cast<Real>(goalCell.y) + 0.5f) * PATHFIND_CELL_SIZE_F;
+			if (TheTerrainLogic)
+				clippedTo.z = TheTerrainLogic->getLayerHeight(clippedTo.x, clippedTo.y, goalLayer);
+			if (adjustedTo)
+				*adjustedTo = clippedTo;
+		}
+	}
+
+	ICoord2D anchorGoal = goalCell;
+	if (!m_flowField->ensureReachable(
+		startCell.x,
+		startCell.y,
+		startLayer,
+		goalCell.x,
+		goalCell.y,
+		goalLayer,
+		locoClass,
+		currentFrame,
+		&anchorGoal))
+	{
+		return nullptr;
+	}
+
+	Path *path = newInstance(Path);
+	path->prependNode(&clippedTo, goalLayer);
+	path->prependNode(&clippedFrom, startLayer);
+	path->setFlowFieldInfo(anchorGoal, goalLayer, static_cast<UnsignedByte>(locoClass));
+	path->markOptimized();
+	return path;
+}
+
+Bool Pathfinder::sampleFlowField(
+	const Object *obj,
+	const Coord3D &unitPos,
+	PathfindLayerEnum unitLayer,
+	const Coord3D &exactGoalPos,
+	const ICoord2D &anchorGoal,
+	PathfindLayerEnum goalLayer,
+	UnsignedByte locoClass,
+	ClosestPointOnPathInfo &out,
+	Bool *deferred
+)
+{
+	(void)obj;
+	if (deferred)
+		*deferred = FALSE;
+	if (!m_flowField || !GXTrace::isFlowFieldEnabled() || !m_flowField->isReady())
+		return FALSE;
+
+	// GeneralsX @performance Muse 09/12/2026 Upstream steers each unit at
+	// its assigned lane fraction across the route's width (group lane /
+	// CrowdModel, stage 2 here); until that lands every unit aims at the
+	// field's centerline and the field's congestion costs do the spreading.
+	const Real laneFrac = 0.5f;
+
+	const UnsignedInt currentFrame = TheGameLogic ? TheGameLogic->getFrame() : 0;
+	const FlowSampleResult sample = m_flowField->sampleDirection(
+		unitPos,
+		unitLayer,
+		exactGoalPos,
+		anchorGoal.x,
+		anchorGoal.y,
+		goalLayer,
+		static_cast<FlowLocoClass>(locoClass),
+		currentFrame,
+		laneFrac
+	);
+	if (deferred)
+		*deferred = sample.deferred;
+	if (!sample.valid)
+		return FALSE;
+
+	out.posOnPath = sample.steerPos;
+	out.distAlongPath = sample.distRemaining;
+	out.layer = sample.layer;
+	out.bendDist = sample.bendDist;
+	out.bendCos = sample.bendCos;
+	return TRUE;
+}
+
 Path *Pathfinder::findPath( Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 													 const Coord3D *rawTo)
 {
+	// GeneralsX @performance Android port 08/12/2026 Logic sub-bucket
+	// timing: synchronous A* from an AIUpdate module is path time too,
+	// not object-update time. Depth-guarded against the queue scope.
+	GXTrace::LogicPathScope gxPathScope;
+	// GeneralsX @performance Muse 08/12/2026 A stopped search is claimed by its
+	// unit's turn in the queue and carried on from the same cell - the corridor
+	// and passable marks it was picked with are still in place. Any other search
+	// drops it first, so the lists are never shared (ported from Reforged v4.3.2,
+	// GPL-3.0-or-later).
+	if (obj && obj->getID() == m_search.owner && m_search.owner == m_queueOwnerID
+		&& rawTo->x == m_search.rawTo.x && rawTo->y == m_search.rawTo.y && rawTo->z == m_search.rawTo.z)
+	{
+		m_search.claimed = TRUE;
+		if (m_search.done) {
+			Path *path = m_search.result;
+			m_search.result = nullptr;
+			m_search.done = FALSE;
+			m_search.owner = INVALID_ID;
+			return path;
+		}
+		return continueFindPath(obj, locomotorSet, TRUE);
+	}
+	dropSuspendedSearch();
+	// GeneralsX @performance Muse 09/12/2026 The shared field answers first;
+	// classic A* below is the fallback for everything it cannot serve.
+	Path *flowPath = createFlowFieldPath(obj, locomotorSet, from, rawTo, FALSE, nullptr);
+	if (flowPath != nullptr) {
+		return flowPath;
+	}
 	if (!clientSafeQuickDoesPathExist(locomotorSet, from, rawTo)) {
 		return nullptr;
 	}
@@ -6682,7 +7600,154 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 	// "closed" list is initially empty
 	m_closedList.reset();
 
-	Int cellCount = 0;
+	// GeneralsX @performance Muse 08/12/2026 The search itself lives in
+	// continueFindPath, with its state in m_search, so a search the queue's cells
+	// run out on can stop and carry on next frame (ported from Reforged v4.3.2,
+	// GPL-3.0-or-later). Only a queued unit's search may stop; any other caller
+	// gets the whole search now, as before.
+	ResumableSearch &search = m_search;
+	search.owner = INVALID_ID;
+	search.done = FALSE;
+	search.claimed = FALSE;
+	search.result = nullptr;
+	search.from = *from;
+	search.rawTo = *rawTo;
+	search.to = *to;
+	search.goalCell = goalCell;
+	search.parentCell = parentCell;
+	search.closestCell = nullptr;
+	search.closestDistanceSqr = 1.0e30f;
+	search.startCellNdx = startCellNdx;
+	search.goalCellNdx = cell;
+	search.radius = radius;
+	search.centerInCell = centerInCell;
+	search.isHuman = isHuman;
+	search.cellCount = 0;
+	search.credited = 0;
+	search.isTunneling = m_isTunneling;
+	search.ignoreObstacleID = m_ignoreObstacleID;
+	if (GXTrace::isPerfEnabled())
+		++GXTrace::pathStats().started;
+	return continueFindPath(obj, locomotorSet, obj && obj->getID() == m_queueOwnerID);
+}
+
+/* End the search in m_search and hand its cells back. The cells it took this frame
+   stay charged to the frame's budget through cleanOpenAndClosedLists; the ones
+   earlier frames were charged for are credited back out. */
+void Pathfinder::closeSearch( void )
+{
+	cleanOpenAndClosedLists();
+	m_cumulativeCellsAllocated -= m_search.credited;
+	m_search.credited = 0;
+	m_search.owner = INVALID_ID;
+}
+
+/* Throw a stopped search away: its unit is gone, asked for something else, or the
+   zones under it changed. The unit asks again from the head of its line. */
+void Pathfinder::dropSuspendedSearch( void )
+{
+	if (m_search.owner == INVALID_ID)
+		return;
+	if (m_search.done) {
+		deleteInstance(m_search.result);
+		m_search.result = nullptr;
+		m_search.done = FALSE;
+		m_search.owner = INVALID_ID;
+		return;
+	}
+	m_isTunneling = false;
+	closeSearch();
+	if (m_search.goalCell) {
+		m_search.goalCell->releaseInfo();
+	}
+}
+
+/* Another search is about to use the open and closed lists, so a stopped search is
+   finished now, past the budget, and its answer kept for its unit's next turn -
+   unless the unit no longer wants it, in which case it is dropped. The unit whose
+   turn is running claims its own search through findPath instead. */
+void Pathfinder::settleSuspendedSearch( void )
+{
+	if (m_search.owner == INVALID_ID || m_search.done)
+		return;
+	Object *obj = TheGameLogic->findObjectByID(m_search.owner);
+	AIUpdateInterface *ai = obj ? obj->getAIUpdateInterface() : nullptr;
+	const Coord3D *want = ai ? ai->friend_getRequestedDestination() : nullptr;
+	if (!ai || !want || !ai->isWaitingForPath() || m_search.owner == m_queueOwnerID
+		|| want->x != m_search.rawTo.x || want->y != m_search.rawTo.y || want->z != m_search.rawTo.z) {
+		dropSuspendedSearch();
+		return;
+	}
+	const ObjectID keepIgnore = m_ignoreObstacleID;
+	Path *path = continueFindPath(obj, ai->getLocomotorSet(), FALSE);
+	m_ignoreObstacleID = keepIgnore;
+	m_search.owner = obj->getID();
+	m_search.done = TRUE;
+	m_search.result = path;
+}
+
+/* GeneralsX @performance Muse 09/12/2026 Ground truth for the repath gates:
+	TRUE while every optimized segment of the path is still line-passable for
+	this unit. Unit occupancy does not invalidate a segment (separation and
+	move-away handle that); only the grid does. */
+Bool Pathfinder::isPathStillPassable( const Object *obj, Path *path )
+{
+	if (!obj || !path || !path->getFirstNode())
+		return false;
+	const AIUpdateInterface *ai = obj->getAIUpdateInterface();
+	if (!ai)
+		return false;
+	const LocomotorSurfaceTypeMask surfaces = ai->getLocomotorSet().getValidSurfaces();
+	for (PathNode *node = path->getFirstNode(); node && node->getNextOptimized(); node = node->getNextOptimized())
+	{
+		if (!isLinePassable(obj, surfaces, node->getLayer(), *node->getPosition(),
+			*node->getNextOptimized()->getPosition(), false, true))
+			return false;
+	}
+	return true;
+}
+
+/* The main search's A* loop, from wherever it last stopped. With mayStop, running
+   out of the queue's cells for the frame stops the search where it stands - its
+   cells stay on the lists and its unit keeps the head of its line - and the next
+   frame carries on from the same cell. The budget counts cells, so every machine
+   stops on the same cell. A search that takes MAX_INTERNAL_CELL_COUNT cells in
+   all answers with the path to the closest cell it reached instead of none. */
+Path *Pathfinder::continueFindPath( Object *obj, const LocomotorSet& locomotorSet, Bool mayStop )
+{
+	enum { MAX_INTERNAL_CELL_COUNT = 40000 };
+	ResumableSearch &s = m_search;
+	if (s.owner != INVALID_ID) {
+		// carrying on: the search's own state goes back in place
+		m_isTunneling = s.isTunneling;
+		m_ignoreObstacleID = s.ignoreObstacleID;
+		if (!s.goalCell->allocateInfo(s.goalCellNdx)) {
+			dropSuspendedSearch();
+			return nullptr;
+		}
+		// GeneralsX @bugfix Muse 08/12/2026 Resume guard: if the lists were
+		// disturbed while this search slept, the head cell lost its info;
+		// drop the search (the unit re-requests) instead of crashing.
+		if (!m_openList.empty() && !m_openList.getHead()->hasInfo()) {
+			dropSuspendedSearch();
+			return nullptr;
+		}
+	}
+	const Coord3D *from = &s.from;
+	const Coord3D *to = &s.to;
+	PathfindCell *goalCell = s.goalCell;
+	PathfindCell *parentCell = s.parentCell;
+	const Bool isHuman = s.isHuman;
+	const Bool centerInCell = s.centerInCell;
+	const Int radius = s.radius;
+	const ICoord2D startCellNdx = s.startCellNdx;
+	Bool isCrusher = obj ? obj->getCrusherLevel() > 0 : false;
+#ifdef DEBUG_LOGGING
+	Int startTimeMS = ::GetTickCount();
+#endif
+	Int cellCount = s.cellCount;
+	const Int cellsBefore = cellCount;
+	Bool hitCellCap = false;
 
 	//
 	// Continue search until "open" list is empty, or
@@ -6690,6 +7755,10 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 	//
 	while( !m_openList.empty() )
 	{
+		if (cellCount > MAX_INTERNAL_CELL_COUNT) {
+			hitCellCap = true;
+			break;
+		}
 		// take head cell off of open list - it has lowest estimated total path cost
 		parentCell = m_openList.getHead();
 		parentCell->removeFromOpenList(m_openList);
@@ -6719,16 +7788,21 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 			m_isTunneling = false;
 			// construct and return path
 			Path *path =  buildActualPath( obj, locomotorSet.getValidSurfaces(), from, goalCell, centerInCell, false );
+			if (GXTrace::isPerfEnabled()) {
+				GXTrace::PathStats &ps = GXTrace::pathStats();
+				++ps.completed;
+				ps.cells += cellCount - cellsBefore;
+			}
 #if RETAIL_COMPATIBLE_PATHFINDING
 			if (!s_useFixedPathfinding)
 			{
 				parentCell->releaseInfo();
-				cleanOpenAndClosedLists();
+				closeSearch();
 			}
 			else
 #endif
 			{
-				cleanOpenAndClosedLists();
+				closeSearch();
 				parentCell->releaseInfo();
 			}
 			return path;
@@ -6737,11 +7811,67 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 		// put parent cell onto closed list - its evaluation is finished
 		parentCell->putOnClosedList( m_closedList );
 
+		// the closest cell reached, for the cell cap's partial answer
+		{
+			const Int dx = (Int)parentCell->getXIndex() - s.goalCellNdx.x;
+			const Int dy = (Int)parentCell->getYIndex() - s.goalCellNdx.y;
+			const Real distSqr = (Real)(dx*dx + dy*dy);
+			if (distSqr < s.closestDistanceSqr) {
+				s.closestDistanceSqr = distSqr;
+				s.closestCell = parentCell;
+			}
+		}
+
 		// Check to see if we can change layers in this cell.
 		checkChangeLayers(parentCell);
 
 		cellCount += examineNeighboringCells(parentCell, goalCell, locomotorSet, isHuman, centerInCell, radius, startCellNdx, obj, NO_ATTACK);
 
+		if (mayStop && !m_openList.empty()
+			&& m_cumulativeCellsAllocated + (cellCount - cellsBefore) >= m_queueCellBudget)
+		{
+			// the frame's cells are spent: stop here and carry on next frame
+			m_cumulativeCellsAllocated += cellCount - cellsBefore;
+			s.credited += cellCount - cellsBefore;
+			s.cellCount = cellCount;
+			s.parentCell = parentCell;
+			s.owner = obj->getID();
+			s.done = FALSE;
+			s.claimed = TRUE;
+			s.isTunneling = m_isTunneling;
+			s.ignoreObstacleID = m_ignoreObstacleID;
+			m_isTunneling = false;
+			if (GXTrace::isPerfEnabled()) {
+				GXTrace::PathStats &ps = GXTrace::pathStats();
+				++ps.suspended;
+				ps.cells += cellCount - cellsBefore;
+			}
+			return nullptr;
+		}
+	}
+
+	if (hitCellCap && s.closestCell && s.closestCell != parentCell)
+	{
+		// the search took its whole allowance without reaching the goal: answer
+		// with the path to the closest cell it reached, and the unit asks again
+		// from there
+		m_isTunneling = false;
+		Path *path = buildActualPath( obj, locomotorSet.getValidSurfaces(), from, s.closestCell, centerInCell, false );
+		if (path) {
+			// GeneralsX @performance Muse 09/12/2026 Mark the cap partial so
+			// the unit schedules a continuation search en route instead of
+			// treating the closest cell as its destination.
+			path->setIsPartial(true);
+			if (GXTrace::isPerfEnabled()) {
+				GXTrace::PathStats &ps = GXTrace::pathStats();
+				++ps.completed;
+				ps.cells += cellCount - cellsBefore;
+			}
+			closeSearch();
+			parentCell->releaseInfo();
+			goalCell->releaseInfo();
+			return path;
+		}
 	}
 
 	// failure - goal cannot be reached
@@ -6805,22 +7935,28 @@ Path *Pathfinder::internalFindPath( Object *obj, const LocomotorSet& locomotorSe
 	}
 #endif
 
+	if (GXTrace::isPerfEnabled()) {
+		GXTrace::PathStats &ps = GXTrace::pathStats();
+		++ps.completed;
+		ps.cells += cellCount - cellsBefore;
+	}
 	m_isTunneling = false;
 #if RETAIL_COMPATIBLE_PATHFINDING
 	if (!s_useFixedPathfinding)
 	{
 		goalCell->releaseInfo();
-		cleanOpenAndClosedLists();
+		closeSearch();
 	}
 	else
 #endif
 	{
-		cleanOpenAndClosedLists();
+		closeSearch();
 		parentCell->releaseInfo();
 		goalCell->releaseInfo();
 	}
 	return nullptr;
 }
+
 
 /**
  * Checks to see if there is enough path width at this cell for ground
@@ -7113,6 +8249,10 @@ struct GroundCellsStruct
 Path *Pathfinder::findGroundPath( const Coord3D *from,
 													 const Coord3D *rawTo, Int pathDiameter, Bool crusher)
 {
+	// GeneralsX @bugfix Muse 08/12/2026 Shared-list search: settle a
+	// suspended main search first, or its lists are orphaned and the
+	// resume crashes (device crash on run35, examineNeighboringCells).
+	settleSuspendedSearch();
 	//CRCDEBUG_LOG(("Pathfinder::findGroundPath()"));
 #ifdef DEBUG_LOGGING
 	Int startTimeMS = ::GetTickCount();
@@ -7122,6 +8262,9 @@ Path *Pathfinder::findGroundPath( const Coord3D *from,
 #endif
 	Bool centerInCell = false;
 
+	// GeneralsX @performance Muse 08/12/2026 This search uses the lists, so a
+	// stopped main search is settled first and its answer kept for its unit.
+	settleSuspendedSearch();
 	m_zoneManager.clearPassableFlags();
 	Bool isHuman = true;
 
@@ -7253,11 +8396,36 @@ Path *Pathfinder::findGroundPath( const Coord3D *from,
 	// until goal is found.
 	//
 	Int cellCount = 0;
+	// GeneralsX @performance Muse 09/12/2026 Track the closest cell reached
+	// so a cap-cut search answers with a partial ground path instead of none
+	// (the group keeps moving toward its goal and recomputes from closer in).
+	PathfindCell *groundStartCell = parentCell;
+	PathfindCell *groundClosestCell = nullptr;
+	Real groundClosestDistSqr = 1.0e30f;
+	Bool groundHitCap = false;
 	while( !m_openList.empty() )
 	{
+		// GeneralsX @performance Muse 08/12/2026 Bounded like the main search:
+		// past twice the frame's cells the search gives up and the caller asks
+		// again, instead of running for seconds in one tick.
+		if (cellCount > 2 * (Int)PATHFIND_CELLS_PER_FRAME)
+		{
+			groundHitCap = true;
+			break;
+		}
 		// take head cell off of open list - it has lowest estimated total path cost
 		parentCell = m_openList.getHead();
 		parentCell->removeFromOpenList(m_openList);
+		{
+			const Int dx = (Int)parentCell->getXIndex() - cell.x;
+			const Int dy = (Int)parentCell->getYIndex() - cell.y;
+			const Real distSqr = (Real)(dx * dx + dy * dy);
+			if (distSqr < groundClosestDistSqr)
+			{
+				groundClosestDistSqr = distSqr;
+				groundClosestCell = parentCell;
+			}
+		}
 
 		if (parentCell == goalCell)
 		{
@@ -7433,6 +8601,23 @@ Path *Pathfinder::findGroundPath( const Coord3D *from,
 
 			// insert newCell in open list such that open list is sorted, smallest total path cost first
 			newCell->putOnSortedOpenList( m_openList );
+		}
+	}
+	// GeneralsX @performance Muse 09/12/2026 Cap-cut, not exhausted: answer
+	// with the ground path to the closest cell reached. AIGroup guides its
+	// members along it and recomputes the ground path on the next group
+	// order/regroup, so the group advances instead of standing still.
+	if (groundHitCap && groundClosestCell && groundClosestCell != groundStartCell)
+	{
+		m_isTunneling = false;
+		Path *path = buildGroundPath(crusher, from, groundClosestCell, centerInCell, pathDiameter);
+		if (path)
+		{
+			path->setIsPartial(true);
+			cleanOpenAndClosedLists();
+			parentCell->releaseInfo();
+			goalCell->releaseInfo();
+			return path;
 		}
 	}
 	// failure - goal cannot be reached
@@ -7632,6 +8817,10 @@ Path *Pathfinder::findClosestHierarchicalPath( Bool isHuman, const LocomotorSet&
 Path *Pathfinder::internal_findHierarchicalPath( Bool isHuman, const LocomotorSurfaceTypeMask locomotorSurface, const Coord3D *from,
 													 const Coord3D *rawTo, Bool crusher, Bool closestOK)
 {
+	// GeneralsX @bugfix Muse 08/12/2026 Shared-list search: settle a
+	// suspended main search first, or its lists are orphaned and the
+	// resume crashes (device crash on run35, examineNeighboringCells).
+	settleSuspendedSearch();
 	//CRCDEBUG_LOG(("Pathfinder::findGroundPath()"));
 #ifdef DEBUG_LOGGING
 	Int startTimeMS = ::GetTickCount();
@@ -7673,6 +8862,12 @@ Path *Pathfinder::internal_findHierarchicalPath( Bool isHuman, const LocomotorSu
 	PathfindLayerEnum layer = TheTerrainLogic->getLayerForDestination(from);
 	PathfindCell *parentCell = getClippedCell( layer,&clipFrom );
 	if (!parentCell) {
+#if RETAIL_COMPATIBLE_PATHFINDING
+		if (s_useFixedPathfinding)
+#endif
+		{
+			goalCell->releaseInfo();
+		}
 		return nullptr;
 	}
 
@@ -7803,6 +8998,12 @@ Path *Pathfinder::internal_findHierarchicalPath( Bool isHuman, const LocomotorSu
 	//
 	while( !m_openList.empty() )
 	{
+		// GeneralsX @performance Muse 08/12/2026 Bounded like the main search:
+		// past twice the frame's cells the corridor search gives up (no corridor
+		// marks, so the main search runs unrestricted under its own budget)
+		// instead of running for seconds in one tick.
+		if (cellCount > 2 * (Int)PATHFIND_CELLS_PER_FRAME)
+			break;
 		// take head cell off of open list - it has lowest estimated total path cost
 		parentCell = m_openList.getHead();
 		parentCell->removeFromOpenList(m_openList);
@@ -8476,6 +9677,9 @@ void Pathfinder::tightenPath(Object *obj, const LocomotorSet& locomotorSet, Coor
 Int Pathfinder::checkPathCost(Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 		const Coord3D *rawTo)
 {
+	// GeneralsX @bugfix Muse 08/12/2026 Shared-list search: settle a
+	// suspended main search first (see findGroundPath).
+	settleSuspendedSearch();
 	//CRCDEBUG_LOG(("Pathfinder::checkPathCost()"));
 	if (m_isMapReady == false) return 0;
 	enum {MAX_COST = 0x7fff0000};
@@ -8649,8 +9853,11 @@ Int Pathfinder::checkPathCost(Object *obj, const LocomotorSet& locomotorSet, con
 					cleanOpenAndClosedLists();
 					parentCell->releaseInfo();
 					goalCell->releaseInfo();
+					return MAX_COST;
 				}
+#if RETAIL_COMPATIBLE_PATHFINDING
  				return cellCount;
+#endif
 			}
 			cellCount++;
 
@@ -8729,6 +9936,10 @@ Int Pathfinder::checkPathCost(Object *obj, const LocomotorSet& locomotorSet, con
 Path *Pathfinder::findClosestPath( Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 																	Coord3D *rawTo, Bool blocked, Real pathCostMultiplier, Bool moveAllies)
 {
+	// GeneralsX @performance Muse 08/12/2026 This search uses the lists, so a
+	// stopped main search is settled first and its answer kept for its unit.
+	settleSuspendedSearch();
+	GXTrace::LogicPathScope gxPathScope;
 	//CRCDEBUG_LOG(("Pathfinder::findClosestPath()"));
 #ifdef DEBUG_LOGGING
 	Int startTimeMS = ::GetTickCount();
@@ -8748,6 +9959,13 @@ Path *Pathfinder::findClosestPath( Object *obj, const LocomotorSet& locomotorSet
 	m_isTunneling = false;
 
 	if (!obj) return nullptr;
+
+	// GeneralsX @performance Muse 09/12/2026 Closest-goal requests snap
+	// through the field the same way (Reforged v5.0.0).
+	Path *flowClosest = createFlowFieldPath(obj, locomotorSet, from, rawTo, TRUE, rawTo);
+	if (flowClosest != nullptr) {
+		return flowClosest;
+	}
 
 	Bool canPathThroughUnits = false;
 	if (obj && obj->getAIUpdateInterface()) {
@@ -9828,8 +11046,15 @@ Bool Pathfinder::isGroundPathPassable( Bool isCrusher, const Coord3D& startWorld
 void Pathfinder::changeBridgeState( PathfindLayerEnum layer, Bool repaired)
 {
 	if (m_layers[layer].isUnused()) return;
+	// GeneralsX @performance Muse 09/12/2026 The bridge's cells are reset
+	// below, infos and all, so a stopped search over them is dropped rather
+	// than resumed onto stale cells (Reforged v5.0.0; the v0.3 resume guard
+	// is the second line of defence).
+	dropSuspendedSearch();
 	if (m_layers[layer].setDestroyed(!repaired)) {
 		m_zoneManager.markZonesDirty();
+		if (m_flowField && GXTrace::isFlowFieldEnabled())
+			m_flowField->onBridgeStateChanged(layer, repaired, m_layers);
 	}
 }
 
@@ -10351,6 +11576,10 @@ if (g_UT_startTiming) return false;
 Path *Pathfinder::getMoveAwayFromPath(Object* obj, Object *otherObj,
 											Path *pathToAvoid, Object *otherObj2, Path *pathToAvoid2)
 {
+	// GeneralsX @bugfix Muse 08/12/2026 Shared-list search: settle a
+	// suspended main search first, or its lists are orphaned and the
+	// resume crashes (device crash on run35, examineNeighboringCells).
+	settleSuspendedSearch();
 	if (!m_isMapReady)
 		return nullptr; // Should always be ok.
 
@@ -10438,8 +11667,19 @@ Path *Pathfinder::getMoveAwayFromPath(Object* obj, Object *otherObj,
 	boxHalfWidth += otherRadius*PATHFIND_CELL_SIZE_F;
 	if (otherCenter) boxHalfWidth+=PATHFIND_CELL_SIZE_F/2;
 
+	// GeneralsX @performance Muse 09/12/2026 Step-aside cap (Reforged
+	// 2bdc9187): unbounded, this search sent units 24+ cells away and ate
+	// most of the tick in column jams, cascading more step-asides. Past 400
+	// expansions the unit counts as walled in and stays put (the caller's
+	// existing failure path) - a step-aside is not a move order, so failing
+	// loses nothing the unit was ordered to do. Counts cells: deterministic.
+	const Int MOVE_AWAY_CELL_LIMIT = 400;
+	Int moveAwayCells = 0;
+
 	while( !m_openList.empty() )
 	{
+		if (++moveAwayCells > MOVE_AWAY_CELL_LIMIT)
+			break;
 		// take head cell off of open list - it has lowest estimated total path cost
 		parentCell = m_openList.getHead();
 		parentCell->removeFromOpenList(m_openList);
@@ -10544,11 +11784,30 @@ Path *Pathfinder::getMoveAwayFromPath(Object* obj, Object *otherObj,
 Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet,
 		Path *originalPath, Bool blocked )
 {
+	// GeneralsX @performance Muse 08/12/2026 This search uses the lists, so a
+	// stopped main search is settled first and its answer kept for its unit.
+	settleSuspendedSearch();
 	//CRCDEBUG_LOG(("Pathfinder::patchPath()"));
 #ifdef DEBUG_LOGGING
 	Int startTimeMS = ::GetTickCount();
 #endif
 	if (originalPath==nullptr) return nullptr;
+	// GeneralsX @performance Muse 09/12/2026 A patch is a fresh route to the
+	// same goal, which is exactly what the field already holds (Reforged
+	// v5.0.0); the cell walk below remains the fallback.
+	if (obj && originalPath->getLastNode()) {
+		Path *flowPatch = createFlowFieldPath(
+			obj,
+			locomotorSet,
+			obj->getPosition(),
+			originalPath->getLastNode()->getPosition(),
+			TRUE,
+			nullptr
+		);
+		if (flowPatch != nullptr) {
+			return flowPatch;
+		}
+	}
 	Bool centerInCell;
 	Int radius;
 	getRadiusAndCenter(obj, radius, centerInCell);
@@ -10658,15 +11917,7 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 
 	}
 	if (startNode == originalPath->getLastNode()) {
-#if RETAIL_COMPATIBLE_PATHFINDING
-		if (!s_useFixedPathfinding) {
-			cleanOpenAndClosedLists();
-		}
-		else
-#endif
-		{
-			parentCell->releaseInfo();
-		}
+		cleanOpenAndClosedLists();
 		return nullptr; // no open nodes.
 	}
 	PathfindCell *candidateGoal;
@@ -10678,16 +11929,36 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 		if (s_useFixedPathfinding)
 #endif
 		{
-			parentCell->releaseInfo();
+			cleanOpenAndClosedLists();
 		}
 		return nullptr;
 	}
+
+	// GeneralsX @performance Muse 09/12/2026 Closest-cell tracking for the
+	// CELL_LIMIT partial answer below.
+	PathfindCell *patchStartCell = parentCell;
+	PathfindCell *patchBestCell = nullptr;
+	Real patchBestDistSqr = 1.0e30f;
 
 	while( !m_openList.empty() )
 	{
 		// take head cell off of open list - it has lowest estimated total path cost
 		parentCell = m_openList.getHead();
 		parentCell->removeFromOpenList(m_openList);
+
+		// GeneralsX @performance Muse 09/12/2026 Remember the popped cell
+		// nearest the goal: if CELL_LIMIT cuts the search, the unit still
+		// gets a partial patch toward it plus a continuation search.
+		{
+			const Real dx = (Real)parentCell->getXIndex() - (Real)goalCellNdx.x;
+			const Real dy = (Real)parentCell->getYIndex() - (Real)goalCellNdx.y;
+			const Real distSqr = dx * dx + dy * dy;
+			if (distSqr < patchBestDistSqr)
+			{
+				patchBestDistSqr = distSqr;
+				patchBestCell = parentCell;
+			}
+		}
 
 		Coord3D cellCenter;
 		adjustCoordToCell(parentCell->getXIndex(), parentCell->getYIndex(), centerInCell, cellCenter, parentCell->getLayer());
@@ -10740,6 +12011,24 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 		}
 	}
 
+	// GeneralsX @performance Muse 09/12/2026 CELL_LIMIT cut the search
+	// before it rejoined the original path: answer with a partial patch to
+	// the closest cell reached, marked partial so a continuation search
+	// refines it en route instead of the unit stopping for a second.
+	if (cellCount >= CELL_LIMIT && patchBestCell && patchBestCell != patchStartCell)
+	{
+		m_isTunneling = false;
+		Path *path = buildActualPath(obj, locomotorSet.getValidSurfaces(), obj->getPosition(), patchBestCell, centerInCell, blocked);
+		if (path)
+		{
+			path->setIsPartial(true);
+			cleanOpenAndClosedLists();
+			parentCell->releaseInfo();
+			candidateGoal->releaseInfo();
+			return path;
+		}
+	}
+
 	DEBUG_LOG(("%d patchPath Pathfind failed --", TheGameLogic->getFrame()));
 	DEBUG_LOG(("Unit '%s', time %f", obj->getTemplate()->getName().str(), (::GetTickCount()-startTimeMS)/1000.0f));
 
@@ -10773,6 +12062,9 @@ Path *Pathfinder::patchPath( const Object *obj, const LocomotorSet& locomotorSet
 Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomotorSet, const Coord3D *from,
 		const Object *victim, const Coord3D* victimPos, const Weapon *weapon )
 {
+	// GeneralsX @performance Muse 08/12/2026 This search uses the lists, so a
+	// stopped main search is settled first and its answer kept for its unit.
+	settleSuspendedSearch();
 	if (!m_isMapReady)
 		return nullptr; // Should always be ok.
 
@@ -10876,10 +12168,13 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 
 	// determine goal cell
 	PathfindCell *goalCell = getCell( LAYER_GROUND, victimCellNdx.x, victimCellNdx.y );
-	if (!goalCell)
-		return nullptr;
-
- 	if (!goalCell->allocateInfo(victimCellNdx)) {
+	if (!goalCell || !goalCell->allocateInfo(victimCellNdx)) {
+#if RETAIL_COMPATIBLE_PATHFINDING
+		if (s_useFixedPathfinding)
+#endif
+		{
+			parentCell->releaseInfo();
+		}
 		return nullptr;
 	}
 
@@ -10904,6 +12199,9 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 	//
 
 	PathfindCell *closestCell = nullptr;
+	// GeneralsX @performance Muse 09/12/2026 Remember the start cell so the
+	// cap partial below never answers with a stay-where-you-are path.
+	PathfindCell *attackStartCell = parentCell;
 	Real closestDistanceSqr = FLT_MAX;
 	Bool checkLOS = false;
 	if (!victim) {
@@ -11098,10 +12396,29 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 		cleanOpenAndClosedLists();
 		return path;
 	}
+#endif
+	// GeneralsX @performance Muse 09/12/2026 ATTACK_CELL_LIMIT cut the
+	// search (the disabled block above sketched this in retail): answer with
+	// the path to the closest cell reached, marked partial so a continuation
+	// attack search refines it en route. A search that exhausted its open
+	// list below the limit still fails as before - the victim is genuinely
+	// unreachable and the state machine's failure handling owns that case.
+	if (cellCount >= ATTACK_CELL_LIMIT && closestCell && closestCell != attackStartCell)
+	{
+		m_isTunneling = false;
+		Path *path = buildActualPath(obj, locomotorSet.getValidSurfaces(), obj->getPosition(), closestCell, centerInCell, false);
+		if (path)
+		{
+			path->setIsPartial(true);
+			cleanOpenAndClosedLists();
+			parentCell->releaseInfo();
+			goalCell->releaseInfo();
+			return path;
+		}
+	}
 #if defined(RTS_DEBUG)
 	DEBUG_LOG(("%d (%d cells) Attack Pathfind failed from (%f,%f) to (%f,%f) --", TheGameLogic->getFrame(), cellCount, from->x, from->y, victim->getPosition()->x, victim->getPosition()->y));
 	DEBUG_LOG(("Unit '%s', attacking '%s' time %f", obj->getTemplate()->getName().str(),  victim->getTemplate()->getName().str(), (::GetTickCount()-startTimeMS)/1000.0f));
-#endif
 #endif
 #ifdef DUMP_PERF_STATS
 	TheGameLogic->incrementOverallFailedPathfinds();
@@ -11128,6 +12445,9 @@ Path *Pathfinder::findAttackPath( const Object *obj, const LocomotorSet& locomot
 Path *Pathfinder::findSafePath( const Object *obj, const LocomotorSet& locomotorSet,
 		const Coord3D *from, const Coord3D* repulsorPos1, const Coord3D* repulsorPos2, Real repulsorRadius)
 {
+	// GeneralsX @performance Muse 08/12/2026 This search uses the lists, so a
+	// stopped main search is settled first and its answer kept for its unit.
+	settleSuspendedSearch();
 	//CRCDEBUG_LOG(("Pathfinder::findSafePath()"));
 	if (m_isMapReady == false) return nullptr; // Should always be ok.
 #if defined(RTS_DEBUG)
@@ -11185,6 +12505,7 @@ Path *Pathfinder::findSafePath( const Object *obj, const LocomotorSet& locomotor
 	//
 
 	Real farthestDistanceSqr = 0;
+	Bool safeTookIntermediate = false; // GeneralsX @performance Muse 09/12/2026 MAX_CELLS cut the search
 
 	while( !m_openList.empty() )
 	{
@@ -11219,6 +12540,9 @@ Path *Pathfinder::findSafePath( const Object *obj, const LocomotorSet& locomotor
 				DEBUG_LOG(("Took intermediate path, dist %f, goal dist %f", sqrt(farthestDistanceSqr), repulsorRadius));
 #endif
 				ok = true; // Already a big search, just take this one.
+				// GeneralsX @performance Muse 09/12/2026 Remember the cap cut
+				// this search so the answer can be marked partial below.
+				safeTookIntermediate = true;
 			}
 		}
 		if ( ok &&
@@ -11251,6 +12575,11 @@ Path *Pathfinder::findSafePath( const Object *obj, const LocomotorSet& locomotor
 #endif
 			// construct and return path
 			Path *path = buildActualPath( obj, locomotorSet.getValidSurfaces(), obj->getPosition(), parentCell, centerInCell, false);
+			// GeneralsX @performance Muse 09/12/2026 An intermediate cell short
+			// of the safe radius is a partial: the unit retreats along it and a
+			// continuation safe search refines the rest en route.
+			if (safeTookIntermediate && distSqr <= repulsorDistSqr)
+				path->setIsPartial(true);
 #if RETAIL_COMPATIBLE_PATHFINDING
 			if (!s_useFixedPathfinding) {
 				parentCell->releaseInfo();
@@ -11328,12 +12657,20 @@ void Pathfinder::crc( Xfer *xfer )
 	xfer->xferUser(&m_ignoreObstacleID, sizeof(ObjectID));
 	CRCDEBUG_LOG(("m_ignoreObstacleID: %8.8X", ((XferCRC *)xfer)->getCRC()));
 
-	xfer->xferUser(m_queuedPathfindRequests, sizeof(ObjectID)*PATHFIND_QUEUE_LEN);
-	CRCDEBUG_LOG(("m_queuedPathfindRequests: %8.8X", ((XferCRC *)xfer)->getCRC()));
-	xfer->xferInt(&m_queuePRHead);
-	CRCDEBUG_LOG(("m_queuePRHead: %8.8X", ((XferCRC *)xfer)->getCRC()));
-	xfer->xferInt(&m_queuePRTail);
-	CRCDEBUG_LOG(("m_queuePRTail: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	// GeneralsX @performance Muse 08/12/2026 Two request lines (Reforged v4.3.2 port):
+	// both rings are sim state and CRC'd in serve order, human line first.
+	xfer->xferUser(m_humanQueue.ids, sizeof(ObjectID)*PATHFIND_QUEUE_LEN);
+	CRCDEBUG_LOG(("m_humanQueue.ids: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	xfer->xferInt(&m_humanQueue.head);
+	CRCDEBUG_LOG(("m_humanQueue.head: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	xfer->xferInt(&m_humanQueue.tail);
+	CRCDEBUG_LOG(("m_humanQueue.tail: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	xfer->xferUser(m_computerQueue.ids, sizeof(ObjectID)*PATHFIND_QUEUE_LEN);
+	CRCDEBUG_LOG(("m_computerQueue.ids: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	xfer->xferInt(&m_computerQueue.head);
+	CRCDEBUG_LOG(("m_computerQueue.head: %8.8X", ((XferCRC *)xfer)->getCRC()));
+	xfer->xferInt(&m_computerQueue.tail);
+	CRCDEBUG_LOG(("m_computerQueue.tail: %8.8X", ((XferCRC *)xfer)->getCRC()));
 
 	xfer->xferInt(&m_numWallPieces);
 	CRCDEBUG_LOG(("m_numWallPieces: %8.8X", ((XferCRC *)xfer)->getCRC()));
@@ -11358,6 +12695,7 @@ void Pathfinder::crc( Xfer *xfer )
 	xfer->xferInt(&m_cumulativeCellsAllocated);
 	CRCDEBUG_LOG(("m_cumulativeCellsAllocated: %8.8X", ((XferCRC *)xfer)->getCRC()));
 
+
 }
 
 //-----------------------------------------------------------------------------
@@ -11374,5 +12712,40 @@ void Pathfinder::xfer( Xfer *xfer )
 //-----------------------------------------------------------------------------
 void Pathfinder::loadPostProcess()
 {
-
+	// GeneralsX @performance Muse 08/12/2026 A stopped search is never saved: its
+	// cells and lists belong to the map that was replaced, so the state is simply
+	// cleared and the unit asks again on the loaded map.
+	if (m_search.done) {
+		deleteInstance(m_search.result);
+	}
+	m_search.owner = INVALID_ID;
+	m_search.done = FALSE;
+	m_search.claimed = FALSE;
+	m_search.result = nullptr;
+	m_search.goalCell = nullptr;
+	m_search.parentCell = nullptr;
+	m_search.closestCell = nullptr;
+	m_search.credited = 0;
+	m_queueOwnerID = INVALID_ID;
+	// GeneralsX @performance Muse 09/12/2026 Flow fields are derived state,
+	// never saved: rebuild clearance, road marks and the engine from the
+	// loaded map exactly as newMap does (Reforged v5.0.0).
+	if (m_flowField && GXTrace::isFlowFieldEnabled() && m_map)
+	{
+		if (!m_clearance)
+		{
+			const Int width = m_extent.hi.x + 1;
+			const Int height = m_extent.hi.y + 1;
+			m_clearance = MSGNEW("PathfindClearance") UnsignedByte[width * height];
+			memset(m_clearance, 0, width * height);
+			m_clearanceDirty = true;
+			m_clearanceFrame = 0;
+		}
+		buildClearance();
+		stampRoads();
+		m_flowField->initFromMap(m_map, m_layers, m_extent, m_clearance);
+		m_flowStatHits = m_flowField->getCacheHits();
+		m_flowStatMisses = m_flowField->getCacheMisses();
+		m_flowStatWork = m_flowField->getTotalWork();
+	}
 }

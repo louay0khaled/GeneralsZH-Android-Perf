@@ -8,6 +8,10 @@ set(UTILITY_SRC
     Utility/intrin_compat.h
     Utility/iostream_adapter.h
     Utility/mem_compat.h
+    Utility/premultiply_alpha.h
+    Utility/premultiply_alpha.inl
+    Utility/premultiply_alpha_sse2.inl
+    Utility/premultiply_alpha_x86asm.inl
     Utility/sstream_adapter.h
     Utility/stdint_adapter.h
     Utility/stdio_adapter.h

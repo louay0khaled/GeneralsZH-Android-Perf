@@ -59,7 +59,7 @@
 #define _S_IREAD 0x0100
 #endif
 // GeneralsX @bugfix Android port 16/09/2026 strlcpy: see Download.cpp's identical fix.
-#include "stringex.h"
+#include "Utility/stringex.h"
 // GeneralsX @bugfix Android port 16/09/2026 ARRAY_SIZE -- same missing-include
 // pattern as everything else in this file; core_wwlib's own files get it for
 // free through a shared PCH this target does not use.

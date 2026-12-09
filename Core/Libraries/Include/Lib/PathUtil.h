@@ -62,3 +62,51 @@ inline const wchar_t* getExtension(const wchar_t* path)
 
 	return lastDot;
 }
+
+// GeneralsX @bugfix fbraz3 29/11/2026 Path separator helpers used by FileSystem::normalizePathSeparators.
+inline char getNativePathSeparator()
+{
+#ifdef _WIN32
+	return '\\';
+#else
+	return '/';
+#endif
+}
+
+inline bool isPathSeparator(char c)
+{
+	return c == '/' || c == '\\';
+}
+
+// Copies a game-data path using native separators. Output needs strlen(path) + 1 bytes.
+inline void normalizePathSeparators(char* output, const char* path)
+{
+	const char separator = getNativePathSeparator();
+	while (*path)
+	{
+		*output++ = isPathSeparator(*path) ? separator : *path;
+		++path;
+	}
+	*output = 0;
+}
+
+// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (PathUtil.h): getFileName/getLastPathSeparator were missing, breaking FileTransfer.cpp (Android CI: use of undeclared identifier 'getFileName').
+
+// Returns a pointer to the last path separator of the given path.
+template <typename T> T* getLastPathSeparator(T* path)
+{
+	T* last = nullptr;
+	for (; *path; ++path)
+	{
+		if (isPathSeparator(*path))
+			last = path;
+	}
+	return last;
+}
+
+// Returns the file name after the last path separator or the whole path as is if none was found.
+template <typename T> T* getFileName(T* path)
+{
+	T* lastSeparator = getLastPathSeparator(path);
+	return lastSeparator ? lastSeparator + 1 : path;
+}

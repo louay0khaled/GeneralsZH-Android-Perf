@@ -326,6 +326,15 @@
             "environment": {
                 "PKG_CONFIG_PATH": ""
             }
+        },
+        {
+            "name": "android-vulkan-60",
+            "displayName": "Android (Vulkan + SDL3 + OpenAL) arm64-v8a Device, 60 Hz sim",
+            "inherits": "android-vulkan",
+            "description": "60 Hz simulation variant (SAGE_HIGH_FPS_SIM) packaged as libmain60.so next to the 30 Hz libmain.so; the launcher's Simulation Rate setting picks between them. 60 Hz matches the GeneralsOnline Windows client (crossplay); 30 Hz is the retail rate and the weak-phone perf target.",
+            "cacheVariables": {
+                "SAGE_HIGH_FPS_SIM": "ON"
+            }
         }
     ],
     "buildPresets": [

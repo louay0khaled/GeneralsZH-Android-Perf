@@ -270,33 +270,30 @@ class RefCountPtr
 			}
 		}
 
-#ifdef ALLOW_AUTOMATIC_REF_COUNT_PTR_CONSTRUCTION
-		const RefCountPtr<T> & operator =(T * object)
+		// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ref_ptr.h): operator=(T*) was hidden behind ALLOW_AUTOMATIC_REF_COUNT_PTR_CONSTRUCTION, which is never defined, so raw-pointer assignment had no viable overload (Android CI: no viable overloaded '=' in W3DParticleSys.cpp). Upstream defines it unconditionally.
+		// Assigns a pointer T and increments the reference counter of the passed object.
+		// Is generally used for objects returned by "Peek" functions.
+		// Prefer using constructor and assignment operator.
+		void Assign_Add_Ref(T *t)
 		{
-			if (Referent == object) {
-				return *this;
+			if (t != nullptr) {
+				t->Add_Ref();
 			}
 
-			Referent = object;
-
-			if (Referent) {
-				Referent->Add_Ref();
-			}
-
-			return *this;
-		}
-#else
-		const RefCountPtr<T> & operator =(DummyPtrType * dummy_ptr)
-		{
 			if (Referent) {
 				Referent->Release_Ref();
 			}
 
-			Referent = 0;
+			Referent = t;
+		}
 
+		// Assigns a pointer T and increments the reference counter of the passed object.
+		// Is generally used for objects returned by "Peek" functions.
+		const RefCountPtr<T> & operator =(T * object)
+		{
+			Assign_Add_Ref(object);
 			return *this;
 		}
-#endif
 
 		template <class RHS>
 		const RefCountPtr<T> & operator =(const RefCountPtr<RHS> & rhs)
@@ -327,6 +324,20 @@ class RefCountPtr
 
 			Referent = rhs.Referent;
 			return *this;
+		}
+
+		// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ref_ptr.h): Assign_No_Add_Ref was missing here, breaking TUs that assign NEW_REF/Get results (Android CI: no member named 'Assign_No_Add_Ref' in textureatlas.cpp).
+		// Assigns a pointer T and does not increment the reference counter of the passed object.
+		// Is generally used for objects returned by operator new and "Get" functions.
+		void Assign_No_Add_Ref(T *t)
+		{
+			WWASSERT(t == nullptr || t->Num_Refs() >= 1);
+
+			if (Referent) {
+				Referent->Release_Ref();
+			}
+
+			Referent = t;
 		}
 
 		~RefCountPtr()

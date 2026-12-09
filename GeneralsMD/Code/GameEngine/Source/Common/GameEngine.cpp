@@ -694,7 +694,8 @@ void GameEngine::init()
 	DEBUG_LOG(("%s", Buf));////////////////////////////////////////////////////////////////////////////
 	#endif/////////////////////////////////////////////////////////////////////////////////////////////
 		initSubsystem(TheAudio,"TheAudio", createAudioManager(TheGlobalData->m_headless), nullptr);
-		if (!TheAudio->isMusicAlreadyLoaded())
+		// GeneralsX @bugfix fbraz3 28/11/2026 Do not abort headless replay simulation when music files are absent.
+		if (!TheGlobalData->m_headless && !TheAudio->isMusicAlreadyLoaded())
 		{
 			// GeneralsX @bugfix Android port 06/09/2026 This one missing file used
 			// to end the session outright: init ran to completion, the main menu
@@ -1014,11 +1015,7 @@ void GameEngine::init()
 		//
 		if (TheMapCache && TheGlobalData->m_shellMapOn)
 		{
-			AsciiString lowerName = TheGlobalData->m_shellMapName;
-			lowerName.toLower();
-
-			MapCache::const_iterator it = TheMapCache->find(lowerName);
-			if (it == TheMapCache->end())
+			if (TheMapCache->findMap(TheGlobalData->m_shellMapName) == nullptr)
 			{
 				TheWritableGlobalData->m_shellMapOn = FALSE;
 			}
@@ -1105,7 +1102,7 @@ void GameEngine::resetSubsystems()
 }
 
 /// -----------------------------------------------------------------------------------------------
-Bool GameEngine::canUpdateGameLogic(UnsignedInt logicTimeQueryFlags)
+Int GameEngine::canUpdateGameLogic(UnsignedInt logicTimeQueryFlags)
 {
 	// This updates the paused game status of the game logic.
 	TheGameLogic->preUpdate();
@@ -1115,7 +1112,8 @@ Bool GameEngine::canUpdateGameLogic(UnsignedInt logicTimeQueryFlags)
 
 	if (TheNetwork != nullptr)
 	{
-		return canUpdateNetworkGameLogic();
+		// Network lockstep: exactly one logic step per ready network frame, never more.
+		return canUpdateNetworkGameLogic() ? 1 : 0;
 	}
 	else
 	{
@@ -1140,7 +1138,7 @@ Bool GameEngine::canUpdateNetworkGameLogic()
 }
 
 /// -----------------------------------------------------------------------------------------------
-Bool GameEngine::canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags)
+Int GameEngine::canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags)
 {
 	const Int logicTimeScaleFps = TheFramePacer->getActualLogicTimeScaleFps(logicTimeQueryFlags);
 	const Int maxRenderFps = TheFramePacer->getActualFramesPerSecondLimit();
@@ -1154,23 +1152,35 @@ Bool GameEngine::canUpdateRegularGameLogic(UnsignedInt logicTimeQueryFlags)
 	if (useFastMode || logicTimeScaleFps >= maxRenderFps)
 	{
 		// Logic time scale is uncapped or larger equal Render FPS. Update straight away.
-		return true;
+		// GeneralsZH-Android-Perf v0.2: the accumulator holds no banked time on this
+		// path, so reset it -- otherwise a stale bank could fire a second tick on the
+		// first frame after fast mode ends.
+		m_logicTimeAccumulator = 0.0f;
+		return 1;
 	}
 	else
 	{
 		// TheSuperHackers @tweak xezon 06/08/2025
 		// The logic time step is now decoupled from the render update.
+		// GeneralsZH-Android-Perf v0.2: fixed-timestep accumulator + debt cap (Step 1 of
+		// the sim/render decoupling). Bank up to two ticks: a slow frame runs a second
+		// tick instead of dropping the game time, and leftover time is dropped rather
+		// than carried -- the game runs slower than asked after a hitch, never freezes
+		// catching up. Same frames in the same order, only grouped differently between
+		// draws: replays, saves and online CRC are unaffected. gx_noaccum.txt restores
+		// the old one-tick-per-frame bank.
 		const Real targetFrameTime = 1.0f / logicTimeScaleFps;
-		m_logicTimeAccumulator += min(TheFramePacer->getUpdateTime(), targetFrameTime);
+		const Int maxTicksPerFrame = GXTrace::isAccumEnabled() ? 2 : 1;
+		m_logicTimeAccumulator += min(TheFramePacer->getUpdateTime(), (Real)maxTicksPerFrame * targetFrameTime);
 
-		if (m_logicTimeAccumulator >= targetFrameTime)
+		Int ticks = 0;
+		while (m_logicTimeAccumulator >= targetFrameTime && ticks < maxTicksPerFrame)
 		{
 			m_logicTimeAccumulator -= targetFrameTime;
-			return true;
+			++ticks;
 		}
+		return ticks;
 	}
-
-	return false;
 }
 #if defined(GENERALS_ONLINE_HIGH_FPS_RENDER)
 extern NGMPGame* TheNGMPGame;
@@ -1287,11 +1297,22 @@ static void gxTraceEngineUpdatePhase(
 	static double s_prevAvgMs = 0.0;
 	static int s_hitches = 0;
 	static double s_worstMs = 0.0, s_worstPhases[6] = {};
+	// GeneralsZH-Android-Perf v0.1: the average hides the tail a
+	// player actually feels. Keep the last 240 frame times and report
+	// their p95 next to the average: 11.1 ms is the 90 fps budget,
+	// 8.3 ms the 120 fps one.
+	static double s_frameRing[240] = {};
+	static int s_ringPos = 0;
+	static int s_ringCount = 0;
 
 	{
 		const std::chrono::steady_clock::time_point frameEnd = std::chrono::steady_clock::now();
 		if (s_lastFrame.time_since_epoch().count() != 0) {
 			const double frameMs = std::chrono::duration<double, std::milli>(frameEnd - s_lastFrame).count();
+			s_frameRing[s_ringPos] = frameMs;
+			s_ringPos = (s_ringPos + 1) % 240;
+			if (s_ringCount < 240)
+				++s_ringCount;
 			if (s_prevAvgMs > 0.0 && frameMs > 25.0 && frameMs > s_prevAvgMs * 1.8)
 				++s_hitches;
 			if (frameMs > s_worstMs) {
@@ -1316,9 +1337,31 @@ static void gxTraceEngineUpdatePhase(
 	double elapsedUs = std::chrono::duration<double, std::micro>(now - s_windowStart).count();
 	if (elapsedUs >= 1'000'000.0 && s_frames > 0)
 	{
-		GX_PERF_TRACE("[GX-PERF] frames=%d avgFrameMs=%.2f radar=%.2fms audio=%.2fms client=%.2fms network=%.2fms logic=%.2fms step=%.2fms\n",
+		double p95FrameMs = 0.0;
+		if (s_ringCount > 0)
+		{
+			// Insertion sort of at most 240 values, once a second.
+			double sorted[240];
+			for (int i = 0; i < s_ringCount; ++i)
+				sorted[i] = s_frameRing[i];
+			for (int i = 1; i < s_ringCount; ++i)
+			{
+				const double v = sorted[i];
+				int j = i - 1;
+				while (j >= 0 && sorted[j] > v)
+				{
+					sorted[j + 1] = sorted[j];
+					--j;
+				}
+				sorted[j + 1] = v;
+			}
+			p95FrameMs = sorted[(int)(s_ringCount * 0.95) < s_ringCount ? (int)(s_ringCount * 0.95) : s_ringCount - 1];
+		}
+
+		GX_PERF_TRACE("[GX-PERF] frames=%d avgFrameMs=%.2f p95FrameMs=%.2f radar=%.2fms audio=%.2fms client=%.2fms network=%.2fms logic=%.2fms step=%.2fms\n",
 			s_frames,
 			(elapsedUs / 1000.0) / s_frames,
+			p95FrameMs,
 			s_radarUs / 1000.0 / s_frames,
 			s_audioUs / 1000.0 / s_frames,
 			s_clientUs / 1000.0 / s_frames,
@@ -1330,6 +1373,50 @@ static void gxTraceEngineUpdatePhase(
 			s_hitches, s_worstMs, s_worstPhases[0], s_worstPhases[1], s_worstPhases[2], s_worstPhases[3],
 			s_worstPhases[4], s_worstPhases[5], s_gxCatchUpSteps);
 		s_gxCatchUpSteps = 0;
+
+		// GeneralsX @performance Android port 08/12/2026 Logic sub-buckets
+		// (see GXTrace.h): per-tick averages, per-bucket single-tick maxima,
+		// and the worst tick's own split, so a catastrophic tick names its
+		// subsystem. Ticks include catch-up steps, which logic= above does
+		// not time, so ticks can exceed frames in sped-up play.
+		{
+			const GXTrace::LogicWindow &lw = GXTrace::logicWindow();
+			if (lw.ticks > 0)
+			{
+				const double invTicks = 1.0 / (1000.0 * lw.ticks);
+				GX_PERF_TRACE("[GX-PERF-LOGIC] ticks=%d script=%.2fms ai=%.2fms path=%.2fms objects=%.2fms other=%.2fms maxScript=%.1fms maxAi=%.1fms maxPath=%.1fms maxObjects=%.1fms maxOther=%.1fms worstTick=%.1fms worst(script=%.1f ai=%.1f path=%.1f objects=%.1f other=%.1f)\n",
+					lw.ticks,
+					lw.sumUs[GXTrace::LOGIC_BUCKET_SCRIPT] * invTicks,
+					lw.sumUs[GXTrace::LOGIC_BUCKET_AI] * invTicks,
+					lw.sumUs[GXTrace::LOGIC_BUCKET_PATH] * invTicks,
+					lw.sumUs[GXTrace::LOGIC_BUCKET_OBJECTS] * invTicks,
+					lw.sumUs[GXTrace::LOGIC_BUCKET_OTHER] * invTicks,
+					lw.maxUs[GXTrace::LOGIC_BUCKET_SCRIPT] / 1000.0,
+					lw.maxUs[GXTrace::LOGIC_BUCKET_AI] / 1000.0,
+					lw.maxUs[GXTrace::LOGIC_BUCKET_PATH] / 1000.0,
+					lw.maxUs[GXTrace::LOGIC_BUCKET_OBJECTS] / 1000.0,
+					lw.maxUs[GXTrace::LOGIC_BUCKET_OTHER] / 1000.0,
+					lw.worstTickUs / 1000.0,
+					lw.worstUs[GXTrace::LOGIC_BUCKET_SCRIPT] / 1000.0,
+					lw.worstUs[GXTrace::LOGIC_BUCKET_AI] / 1000.0,
+					lw.worstUs[GXTrace::LOGIC_BUCKET_PATH] / 1000.0,
+					lw.worstUs[GXTrace::LOGIC_BUCKET_OBJECTS] / 1000.0,
+					lw.worstUs[GXTrace::LOGIC_BUCKET_OTHER] / 1000.0);
+			}
+			GXTrace::logicWindowClear();
+		}
+		// GeneralsX @performance Muse 08/12/2026 Pathfinding budget proof (see
+		// GXTrace.h PathStats): searches started/completed/suspended and cells
+		// expanded this window, plus zone-rebuild slice time and swaps, so a
+		// device log proves the per-tick search bound holds.
+		{
+			const GXTrace::PathStats &ps = GXTrace::pathStats();
+			GX_PERF_TRACE("[GX-PATH] started=%ld completed=%ld suspended=%ld cells=%ld zoneMs=%.2f zoneMaxMs=%.2f zoneSwaps=%ld flowFields=%ld fieldHits=%ld clustersExpanded=%ld repathsSuppressed=%ld partialContinuations=%ld\n",
+				ps.started, ps.completed, ps.suspended, ps.cells,
+				ps.zoneUs / 1000.0, ps.zoneMaxUs / 1000.0, ps.zoneSwaps,
+				ps.flowFields, ps.fieldHits, ps.clustersExpanded, ps.repathsSuppressed, ps.partialContinuations);
+			GXTrace::pathStatsClear();
+		}
 		s_prevAvgMs = (elapsedUs / 1000.0) / s_frames;
 		s_hitches = 0;
 		s_worstMs = 0.0;
@@ -1406,9 +1493,24 @@ void GameEngine::update()
 		}
 
 		// TheSuperHackers @info Ignores frozen time because the script engine needs updating in the logic update regardless.
+		// GeneralsZH-Android-Perf v0.2: run however many logic ticks are due this rendered
+		// frame (0, 1 or 2 -- see canUpdateRegularGameLogic). A second tick repeats the
+		// same steps as gxCatchUpSpedUpLogic's extra steps: drain messages, preUpdate,
+		// and stop if a scheduled pause landed.
 		double logicUs = 0.0, stepUs = 0.0;
-		if (canUpdateGameLogic(FramePacer::IgnoreFrozenTime))
+		const Int gxLogicSteps = canUpdateGameLogic(FramePacer::IgnoreFrozenTime);
+		for (Int gxStep = 0; gxStep < gxLogicSteps; ++gxStep)
 		{
+			if (gxStep > 0)
+			{
+				TheMessageStream->propagateMessages();
+				TheGameLogic->preUpdate();
+				if (TheGameLogic->isGamePaused())
+					break;
+			}
+
+			std::chrono::steady_clock::time_point gxStepStart;
+			if (gxPerfTrace) gxStepStart = std::chrono::steady_clock::now();
 			TheGameLogic->UPDATE();
 			if (gxPerfTrace) gxT5 = std::chrono::steady_clock::now();
 
@@ -1420,8 +1522,8 @@ void GameEngine::update()
 			if (gxPerfTrace)
 			{
 				std::chrono::steady_clock::time_point gxT6 = std::chrono::steady_clock::now();
-				logicUs = std::chrono::duration<double, std::micro>(gxT5 - gxT4).count();
-				stepUs = std::chrono::duration<double, std::micro>(gxT6 - gxT5).count();
+				logicUs += std::chrono::duration<double, std::micro>(gxT5 - gxStepStart).count();
+				stepUs += std::chrono::duration<double, std::micro>(gxT6 - gxT5).count();
 			}
 		}
 

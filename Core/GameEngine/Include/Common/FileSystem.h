@@ -163,6 +163,8 @@ public:
 	static bool removeExtension(AsciiString& path);
 	static bool removeExtension(UnicodeString& path);
 
+	static AsciiString normalizePathSeparators(const AsciiString& path);	///< converts game-data path separators to the native separator.
+
 protected:
 #if ENABLE_FILESYSTEM_EXISTENCE_CACHE
 	struct FileExistData

@@ -764,7 +764,7 @@ void Particle::loadPostProcess()
 ParticleSystemInfo::ParticleSystemInfo()
 {
 	m_priority = PARTICLE_PRIORITY_LOWEST;
-	m_isGroundAligned = false;
+	m_particleAlignment = PARTICLE_ALIGNMENT_BILLBOARD;
 	m_isEmitAboveGroundOnly = false;
 	m_isParticleUpTowardsEmitter = false;
 
@@ -1013,8 +1013,19 @@ void ParticleSystemInfo::xfer( Xfer *xfer )
 	// is emission volume hollow
 	xfer->xferBool( &m_isEmissionVolumeHollow );
 
-	// is ground aligned
-	xfer->xferBool( &m_isGroundAligned );
+	// particle alignment
+	if (version <= 1)
+	{
+		// TheSuperHackers @info Preserve save compatibility by mapping all non-billboard alignments to ground-aligned particles.
+		Bool groundAligned = m_particleAlignment > PARTICLE_ALIGNMENT_BILLBOARD;
+		xfer->xferBool( &groundAligned );
+		if (xfer->getXferMode() == XFER_LOAD)
+			m_particleAlignment = groundAligned ? PARTICLE_ALIGNMENT_XYPLANAR : PARTICLE_ALIGNMENT_BILLBOARD;
+	}
+	else
+	{
+		xfer->xferUser( &m_particleAlignment, sizeof( ParticleAlignmentType ) );
+	}
 
 	// emit above ground only
 	xfer->xferBool( &m_isEmitAboveGroundOnly );
@@ -1065,7 +1076,63 @@ void ParticleSystemInfo::xfer( Xfer *xfer )
 // ------------------------------------------------------------------------------------------------
 void ParticleSystemInfo::loadPostProcess()
 {
+	validate();
+}
 
+// ------------------------------------------------------------------------------------------------
+// GeneralsX @bugfix Muse 06/12/2026 Ported from upstream GeneralsX (ParticleSys.cpp): validateAlphaKeyframes was missing, breaking ParticleSystemInfo::validate() (Android CI: use of undeclared identifier 'validateAlphaKeyframes').
+template <typename KeyframeType>
+static void validateAlphaKeyframes(KeyframeType *keys, Int keysSize)
+{
+	for (Int i = 1; i < keysSize; ++i)
+	{
+		UnsignedInt &prevFrame = keys[i - 1].frame;
+		UnsignedInt &currFrame = keys[i].frame;
+
+		// The key frames behind the first one end the sequence with frame zero.
+		if (currFrame == 0)
+			break;
+
+		if (currFrame <= prevFrame)
+		{
+			DEBUG_LOG(("validateAlphaKeyframes - Alpha%d is on frame %u and does not follow frame %u. It is moved to frame %u",
+				i + 1, currFrame, prevFrame, prevFrame + 1));
+
+			currFrame = prevFrame + 1;
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+void ParticleSystemInfo::validate()
+{
+	// TheSuperHackers @info Initialize all volume particles that lack ini configuration to the optimum depth of 6
+	// In retail, volume particle depth was not configurable through ini and was hard coded to a particle depth of 6
+	if (m_particleType == ParticleSystemInfo::VOLUME_PARTICLE)
+	{
+		if (m_volumeParticleDepth == INVALID_VOLUME_PARTICLE_DEPTH)
+			m_volumeParticleDepth = OPTIMUM_VOLUME_PARTICLE_DEPTH;
+	}
+	else
+	{
+		m_volumeParticleDepth = DEFAULT_VOLUME_PARTICLE_DEPTH;
+	}
+
+#if PRESERVE_RETAIL_PARTICLES
+	// TheSuperHackers @info Hack to allow isUsingSmudge() functionality with retail smudge particles
+	// The retail data template for smudge particles is not correctly configured with the smudge particle type
+	if (m_particleType != ParticleSystemInfo::SMUDGE && m_particleTypeName.startsWithNoCase("SMUDGE."))
+	{
+		m_particleType = ParticleSystemInfo::SMUDGE;
+	}
+#endif
+
+	validateAlphaKeyframes(m_alphaKey, ARRAY_SIZE(m_alphaKey));
+
+#if !ENABLE_TERRAIN_CONFORMING_PARTICLES
+	if (m_particleAlignment == PARTICLE_ALIGNMENT_CONFORMING)
+		m_particleAlignment = PARTICLE_ALIGNMENT_XYPLANAR;
+#endif
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1184,7 +1251,7 @@ ParticleSystem::ParticleSystem( const ParticleSystemTemplate *sysTemplate,
 	m_emissionVolume = sysTemplate->m_emissionVolume;
 
 	m_isEmissionVolumeHollow = sysTemplate->m_isEmissionVolumeHollow;
-	m_isGroundAligned = sysTemplate->m_isGroundAligned;
+	m_particleAlignment = sysTemplate->m_particleAlignment;
 	m_isEmitAboveGroundOnly = sysTemplate->m_isEmitAboveGroundOnly;
 	m_isParticleUpTowardsEmitter = sysTemplate->m_isParticleUpTowardsEmitter;
 
@@ -1774,7 +1841,7 @@ Particle *ParticleSystem::createParticle( const ParticleInfo *info,
 				 TheGameLODManager->isParticleSkipped()) )
 			return nullptr;
 
-		if ( getParticleCount() > 0 && priority == AREA_EFFECT && m_isGroundAligned && TheParticleSystemManager->getFieldParticleCount() > (UnsignedInt)TheGlobalData->m_maxFieldParticleCount )
+		if ( getParticleCount() > 0 && priority == AREA_EFFECT && isFieldParticle() && TheParticleSystemManager->getFieldParticleCount() > (UnsignedInt)TheGlobalData->m_maxFieldParticleCount )
 			return nullptr;
 
 		// ALWAYS_RENDER particles are exempt from all count limits, and are always created, regardless of LOD issues.
@@ -2090,9 +2157,9 @@ Bool ParticleSystem::update( Int localPlayerIndex  )
 							if (m_attachedSystemName.isEmpty() == false)
 							{
 								const ParticleSystemTemplate *tmp = TheParticleSystemManager->findTemplate( m_attachedSystemName );
-								if (tmp)
+								ParticleSystem *sys = TheParticleSystemManager->createParticleSystem( tmp, TRUE );
+								if (sys)
 								{
-									ParticleSystem *sys = TheParticleSystemManager->createParticleSystem( tmp, TRUE );
 									sys->setControlParticle( p );
 									p->controlParticleSystem( sys );
 								}
@@ -2521,20 +2588,35 @@ void ParticleSystem::xfer( Xfer *xfer )
 	// start timestamp
 	xfer->xferUnsignedInt( &m_startTimestamp );
 
+	// GeneralsX @bugfix fbraz3 28/11/2026 Avoid writing dangling master/slave IDs when the linked system
+	// is destroyed or unsaveable (skipped by ParticleSystemManager::xfer), fixing random save load failures (#239, #329).
+	const Bool detachedFromUnsavedMaster = (xfer->getXferMode() == XFER_SAVE) &&
+		(m_masterSystem != nullptr) &&
+		(m_masterSystem->isDestroyed() || !m_masterSystem->isSaveable());
+
 	// system lifetime left
-	xfer->xferUnsignedInt( &m_systemLifetimeLeft );
+	UnsignedInt systemLifetimeLeft = detachedFromUnsavedMaster ? 0 : m_systemLifetimeLeft;
+	xfer->xferUnsignedInt( &systemLifetimeLeft );
+	if( xfer->getXferMode() == XFER_LOAD )
+		m_systemLifetimeLeft = systemLifetimeLeft;
 
 	// personality store
 	xfer->xferUnsignedInt( &m_personalityStore );
 
 	// is forever
-	xfer->xferBool( &m_isForever );
+	Bool isForever = detachedFromUnsavedMaster ? FALSE : m_isForever;
+	xfer->xferBool( &isForever );
+	if( xfer->getXferMode() == XFER_LOAD )
+		m_isForever = isForever;
 
 	// accumulated size bonus
 	xfer->xferReal( &m_accumulatedSizeBonus );
 
 	// is stopped
-	xfer->xferBool( &m_isStopped );
+	Bool isStopped = detachedFromUnsavedMaster ? TRUE : m_isStopped;
+	xfer->xferBool( &isStopped );
+	if( xfer->getXferMode() == XFER_LOAD )
+		m_isStopped = isStopped;
 
 	// we never save destroyed particle systems so there is no need to consider m_isDestroyed
 	// m_isDestroyed <-- do nothing with me
@@ -2564,10 +2646,25 @@ void ParticleSystem::xfer( Xfer *xfer )
 	xfer->xferBool( &m_isFirstPos );
 
 	// slave system id
-	xfer->xferUser( &m_slaveSystemID, sizeof( ParticleSystemID ) );
+	if( xfer->getXferMode() == XFER_SAVE )
+	{
+		ParticleSystemID slaveSystemID = (m_slaveSystem != nullptr && !m_slaveSystem->isDestroyed() && m_slaveSystem->isSaveable())
+			? m_slaveSystemID
+			: INVALID_PARTICLE_SYSTEM_ID;
+		xfer->xferUser( &slaveSystemID, sizeof( ParticleSystemID ) );
 
-	// master system
-	xfer->xferUser( &m_masterSystemID, sizeof( ParticleSystemID ) );
+		ParticleSystemID masterSystemID = (m_masterSystem != nullptr && !m_masterSystem->isDestroyed() && m_masterSystem->isSaveable())
+			? m_masterSystemID
+			: INVALID_PARTICLE_SYSTEM_ID;
+		xfer->xferUser( &masterSystemID, sizeof( ParticleSystemID ) );
+	}
+	else
+	{
+		xfer->xferUser( &m_slaveSystemID, sizeof( ParticleSystemID ) );
+
+		// master system
+		xfer->xferUser( &m_masterSystemID, sizeof( ParticleSystemID ) );
+	}
 
 	// particle count
 	UnsignedInt particleCount = m_particleCount;
@@ -2641,10 +2738,12 @@ void ParticleSystem::loadPostProcess()
 		// sanity
 		if( m_slaveSystem == nullptr || m_slaveSystem->isDestroyed() == TRUE )
 		{
-
-			DEBUG_CRASH(( "ParticleSystem::loadPostProcess - m_slaveSystem is null or destroyed" ));
-			throw SC_INVALID_DATA;
-
+			// GeneralsX @bugfix fbraz3 28/11/2026 Recover from saves referencing an unsaved/destroyed slave particle system (#239, #329).
+			fprintf( stderr, "[SAVELOAD] ParticleSystem::loadPostProcess: clearing missing/destroyed slave system ID %u on system ID %u\n",
+				static_cast<UnsignedInt>( m_slaveSystemID ), static_cast<UnsignedInt>( m_systemID ) );
+			fflush( stderr );
+			m_slaveSystem = nullptr;
+			m_slaveSystemID = INVALID_PARTICLE_SYSTEM_ID;
 		}
 
 	}
@@ -2668,10 +2767,13 @@ void ParticleSystem::loadPostProcess()
 		// sanity
 		if( m_masterSystem == nullptr || m_masterSystem->isDestroyed() == TRUE )
 		{
-
-			DEBUG_CRASH(( "ParticleSystem::loadPostProcess - m_masterSystem is null or destroyed" ));
-			throw SC_INVALID_DATA;
-
+			// GeneralsX @bugfix fbraz3 28/11/2026 Recover from saves referencing an unsaved/destroyed master particle system (#239, #329).
+			fprintf( stderr, "[SAVELOAD] ParticleSystem::loadPostProcess: detaching orphaned slave system ID %u from missing/destroyed master ID %u\n",
+				static_cast<UnsignedInt>( m_systemID ), static_cast<UnsignedInt>( m_masterSystemID ) );
+			fflush( stderr );
+			m_masterSystem = nullptr;
+			m_masterSystemID = INVALID_PARTICLE_SYSTEM_ID;
+			destroy();
 		}
 
 	}
@@ -2771,7 +2873,7 @@ const FieldParse ParticleSystemTemplate::m_fieldParseTable[] =
 	{ "VolCylinderLength",			INI::parseReal,																nullptr,		offsetof( ParticleSystemTemplate, m_emissionVolume.cylinder.length ) },
 
 	{ "IsHollow",								INI::parseBool,																nullptr,		offsetof( ParticleSystemTemplate, m_isEmissionVolumeHollow ) },
-	{ "IsGroundAligned",				INI::parseBool,																nullptr,		offsetof( ParticleSystemTemplate, m_isGroundAligned ) },
+	{ "IsGroundAligned",				INI::parseIndexList,		GroundAlignmentTypeNames,		offsetof( ParticleSystemTemplate, m_particleAlignment ) },
 	{ "IsEmitAboveGroundOnly",	INI::parseBool,																nullptr,		offsetof( ParticleSystemTemplate, m_isEmitAboveGroundOnly) },
 	{ "IsParticleUpTowardsEmitter",	INI::parseBool,																nullptr,		offsetof( ParticleSystemTemplate, m_isParticleUpTowardsEmitter) },
 
@@ -2896,9 +2998,7 @@ ParticleSystem *ParticleSystemTemplate::createSlaveSystem( Bool createSlaves ) c
 	if (m_slaveTemplate == nullptr && m_slaveSystemName.isEmpty() == false)
 		m_slaveTemplate = TheParticleSystemManager->findTemplate( m_slaveSystemName );
 
-	ParticleSystem *slave = nullptr;
-	if (m_slaveTemplate)
-		slave = TheParticleSystemManager->createParticleSystem( m_slaveTemplate, createSlaves );
+	ParticleSystem *slave = TheParticleSystemManager->createParticleSystem( m_slaveTemplate, createSlaves );
 
 	return slave;
 }

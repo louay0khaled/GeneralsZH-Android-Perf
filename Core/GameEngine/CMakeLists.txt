@@ -168,7 +168,7 @@ set(GAMEENGINE_SRC
 #    Include/GameClient/DrawableInfo.h
     Include/GameClient/DrawGroupInfo.h
 #    Include/GameClient/EstablishConnectionsMenu.h
-#    Include/GameClient/Eva.h
+    Include/GameClient/Eva.h
 #    Include/GameClient/ExtendedMessageBox.h
 #    Include/GameClient/FontDesc.h
     Include/GameClient/FXList.h
@@ -709,7 +709,7 @@ set(GAMEENGINE_SRC
     Source/GameClient/Drawable/Update/BeaconClientUpdate.cpp
     Source/GameClient/Drawable/Update/SwayClientUpdate.cpp
     Source/GameClient/DrawGroupInfo.cpp
-#    Source/GameClient/Eva.cpp
+    Source/GameClient/Eva.cpp
     Source/GameClient/FXList.cpp
 #    Source/GameClient/GameClient.cpp
     Source/GameClient/GameClientDispatch.cpp
@@ -852,6 +852,7 @@ set(GAMEENGINE_SRC
 #    Source/GameLogic/AI/AIGuard.cpp
 #    Source/GameLogic/AI/AIGuardRetaliate.cpp
     Source/GameLogic/AI/AIPathfind.cpp
+    Source/GameLogic/AI/FlowFieldPathfinder.cpp
 #    Source/GameLogic/AI/AIPlayer.cpp
 #    Source/GameLogic/AI/AISkirmishPlayer.cpp
 #    Source/GameLogic/AI/AIStates.cpp

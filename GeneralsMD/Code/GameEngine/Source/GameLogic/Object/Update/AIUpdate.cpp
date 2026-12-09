@@ -29,6 +29,8 @@
 
 #include "PreRTS.h"	// This must go first in EVERY cpp file in the GameEngine
 
+#include <algorithm>	// std::min (flow-field idle separation)
+
 #define DEFINE_LOCOMOTORSET_NAMES					// for TheLocomotorSetNames[]
 #define DEFINE_AUTOACQUIRE_NAMES
 
@@ -54,6 +56,7 @@
 
 #include "GameLogic/AI.h"
 #include "GameLogic/AIPathfind.h"
+#include "GXTrace.h" // GeneralsX @performance Muse 09/12/2026 [GX-PATH] partial-continuation counter
 #include "GameLogic/Locomotor.h"
 #include "GameLogic/Module/AIUpdate.h"
 #include "GameLogic/Module/BodyModule.h"
@@ -433,6 +436,7 @@ void AIUpdateInterface::doPathfind( PathfindServicesInterface *pathfinder )
 			getObject()->getPosition(),
 			&pos1, 	&pos2,
 			getObject()->getVisionRange() + TheAI->getAiData()->m_repulsedDistance);
+		schedulePartialContinuation();
 		return;
 	}
 	if (m_isApproachPath & !isDoingGroundMovement()) {
@@ -446,6 +450,7 @@ void AIUpdateInterface::doPathfind( PathfindServicesInterface *pathfinder )
 			TheAI->pathfinder()->updateGoal(getObject(), getPath()->getLastNode()->getPosition(),
 				getPath()->getLastNode()->getLayer());
 		}
+		schedulePartialContinuation();
 		return;
 	}
 	if (m_isAttackPath) {
@@ -460,6 +465,7 @@ void AIUpdateInterface::doPathfind( PathfindServicesInterface *pathfinder )
 			}
 			//CRCDEBUG_LOG(("AIUpdateInterface::doPathfind() - m_isAttackPath = TRUE after computeAttackPath"));
 			m_isAttackPath = TRUE;
+			schedulePartialContinuation();
 			return;
 		}
 		//CRCDEBUG_LOG(("AIUpdateInterface::doPathfind() - m_isAttackPath = FALSE after computeAttackPath()"));
@@ -476,6 +482,7 @@ void AIUpdateInterface::doPathfind( PathfindServicesInterface *pathfinder )
 		TheAI->pathfinder()->updateGoal(getObject(), getPath()->getLastNode()->getPosition(),
 			getPath()->getLastNode()->getLayer());
 	}
+	schedulePartialContinuation();
 	if (m_queueForPathFrame > TheGameLogic->getFrame()) {
 		m_waitingForPath = TRUE;
 	}
@@ -486,6 +493,29 @@ void AIUpdateInterface::doPathfind( PathfindServicesInterface *pathfinder )
 		wakeUpNow();
 	}
 #endif
+}
+
+/* GeneralsX @performance Muse 09/12/2026 A capped search answered with a
+	partial path (Path::getIsPartial): the unit follows it now and a
+	continuation search half a second later refines the rest from wherever it
+	has reached, instead of the unit treating the closest cell as its
+	destination or stopping outright. The requested destination and request
+	flags stay as the original order set them, so the continuation re-runs
+	the same kind of search (move, attack, safe) through doPathfind. The
+	half-second delay bounds the re-search rate when a cap keeps cutting. */
+//-------------------------------------------------------------------------------------------------
+void AIUpdateInterface::schedulePartialContinuation()
+{
+	if (!m_path || !m_path->getIsPartial()) {
+		return;
+	}
+	// keep moving along the partial while the continuation is pending
+	setLocomotorGoalPositionOnPath();
+	m_waitingForPath = TRUE;
+	setQueueForPathTime(LOGICFRAMES_PER_SECOND / 2);
+	if (GXTrace::isPerfEnabled()) {
+		++GXTrace::pathStats().partialContinuations;
+	}
 }
 
 /* Requests a path to be found.  Note that if it is possible to do it without having to use the
@@ -1591,6 +1621,39 @@ Bool AIUpdateInterface::processCollision(PhysicsBehavior *physics, Object *other
 		Real dx = getObject()->getPosition()->x - otherPos.x;
 		Real dy = getObject()->getPosition()->y - otherPos.y;
 		Real curDSqr = dx*dx+dy*dy;
+		// GeneralsX @performance Muse 09/12/2026 Two parked vehicles closer
+		// than their bodies allow wedge each other's fields forever; the
+		// higher-id one nudges itself apart by a fraction of the overlap
+		// (deterministic: the id order decides who moves), so a formation
+		// that arrived bunched can still leave (Reforged v5.0.0).
+		if (!otherMoving && isIdle() && !getObject()->isKindOf(KINDOF_IMMOBILE) && !other->isKindOf(KINDOF_IMMOBILE) &&
+			getObject()->isKindOf(KINDOF_VEHICLE) && other->isKindOf(KINDOF_VEHICLE))
+		{
+			const Real minSep = (getObject()->getGeometryInfo().getBoundingCircleRadius() +
+				other->getGeometryInfo().getBoundingCircleRadius()) * 0.72f;
+			if (curDSqr < minSep * minSep && getObject()->getID() > other->getID())
+			{
+				Real nx = 1.0f;
+				Real ny = 0.0f;
+				const Real dist = sqrtf(curDSqr);
+				if (dist > 0.01f)
+				{
+					nx = dx / dist;
+					ny = dy / dist;
+				}
+				const Real push = std::min<Real>(1.0f, (minSep - dist) * 0.35f);
+				Coord3D nudged = *getObject()->getPosition();
+				nudged.x += nx * push;
+				nudged.y += ny * push;
+				if (TheAI->pathfinder()->validMovementPosition(getObject()->getCrusherLevel() > 0, getObject()->getLayer(), m_locomotorSet, &nudged))
+				{
+					if (TheTerrainLogic)
+						nudged.z = TheTerrainLogic->getLayerHeight(nudged.x, nudged.y, getObject()->getLayer());
+					getObject()->setPosition(&nudged);
+				}
+				return FALSE;
+			}
+		}
 		if (!otherMoving && curDSqr < PATHFIND_CELL_SIZE_F*PATHFIND_CELL_SIZE_F*0.25f)
 		{
 			if (this->getCurrentStateID() == AI_BUSY) {
@@ -1704,6 +1767,17 @@ Bool AIUpdateInterface::computeQuickPath( const Coord3D *destination )
 Bool AIUpdateInterface::computePath( PathfindServicesInterface *pathServices, Coord3D *destination )
 {
 
+	// GeneralsX @performance Muse 09/12/2026 A flow-field unit that is
+	// blocked is not lost: its field already routes round whatever stands
+	// in the way, so re-aiming the locomotor at the field's next steer
+	// point replaces the patch search a classic path would need here
+	// (Reforged v5.0.0).
+	if (m_isBlockedAndStuck && m_path && m_path->isFlowFieldPath())
+	{
+		m_isBlockedAndStuck = FALSE;
+		setLocomotorGoalPositionOnPath();
+		return TRUE;
+	}
 	if (!m_isBlockedAndStuck)	{
 		destroyPath();
 	}
@@ -1761,6 +1835,16 @@ Bool AIUpdateInterface::computePath( PathfindServicesInterface *pathServices, Co
 		}	else {
 			theNewPath = pathServices->findPath( getObject(), m_locomotorSet, getObject()->getPosition(),
 				destination);
+			// GeneralsX @performance Muse 08/12/2026 The queue's cells for this
+			// frame ran out inside the search (ported from Reforged v4.3.2,
+			// GPL-3.0-or-later): the unit is still waiting, still at the head of
+			// its line, and the search carries on from where it stopped next
+			// frame - so no fallback search and no failure handling here.
+			if (theNewPath == nullptr && TheAI->pathfinder()->isSearchSuspended( getObject()->getID() )) {
+				TheAI->pathfinder()->setIgnoreObstacleID( INVALID_ID );
+				m_waitingForPath = TRUE;
+				return FALSE;
+			}
 		}
 	}
 	if (theNewPath==nullptr && m_path==nullptr) {
@@ -1768,6 +1852,12 @@ Bool AIUpdateInterface::computePath( PathfindServicesInterface *pathServices, Co
 		theNewPath = pathServices->findClosestPath( getObject(), m_locomotorSet, getObject()->getPosition(),
 			destination, m_isBlockedAndStuck, pathCostFactor, FALSE );
 		m_retryPath = true;
+	}
+	// GeneralsX @performance Muse 09/12/2026 A partial path's continuation
+	// must aim at the real destination, not at the closest point a fallback
+	// search adjusted it to.
+	if (theNewPath && theNewPath->getIsPartial()) {
+		*destination = originalDestination;
 	}
 	TheAI->pathfinder()->setIgnoreObstacleID( INVALID_ID );
 	if (theNewPath) {
@@ -1779,7 +1869,10 @@ Bool AIUpdateInterface::computePath( PathfindServicesInterface *pathServices, Co
 			theNewPath->updateLastNode(&originalDestination);
 		}
 		setLocomotorGoalPositionOnPath();
- 		if( !getObject()->isKindOf(KINDOF_NO_COLLIDE))// If I don't collide with things, I don't need to tell them to get out of the way
+		// GeneralsX @performance Muse 09/12/2026 A flow path's two nodes are
+		// not a corridor allies can step off; the field's congestion costs
+		// move traffic instead (Reforged v5.0.0).
+		if( !theNewPath->isFlowFieldPath() && !getObject()->isKindOf(KINDOF_NO_COLLIDE))// If I don't collide with things, I don't need to tell them to get out of the way
 			TheAI->pathfinder()->moveAllies(getObject(), theNewPath);
 	} else {
 		// Keep using the old path.
@@ -2250,7 +2343,43 @@ UpdateSleepTime AIUpdateInterface::doLocomotor()
 						if( speed == FAST_AS_POSSIBLE || speed > myMaxSpeed )
 							speed = myMaxSpeed;
 
-						if (blocked && speed>m_curMaxBlockedSpeed)
+						// GeneralsX @performance Muse 09/12/2026 Flow-field
+						// driving (Reforged v5.0.0): a field unit slowed by the
+						// unit ahead crawls instead of stopping outright, and
+						// one held at a standstill within six cells of its goal
+						// has arrived for every practical purpose - the goal
+						// moves to it rather than the crowd grinding on. The
+						// bump limit classic paths decay frame by frame is
+						// reset: the field, not contact, sets this unit's pace.
+						// Upstream's lateral crowd steering (lane fractions,
+						// smoothed separation aim) is stage 2; congestion
+						// costs in the field do the spreading meanwhile.
+						if (getPath()->isFlowFieldPath())
+						{
+							if (blocked && speed > m_curMaxBlockedSpeed)
+							{
+								speed = m_curMaxBlockedSpeed;
+								if (onPathDistToGoal <= PATHFIND_CELL_SIZE_F * 6.0f && m_blockedFrames >= 12 && m_curMaxBlockedSpeed < 0.1f)
+								{
+									getPath()->updateLastNode(getObject()->getPosition());
+									speed = 0.0f;
+								}
+								else if (onPathDistToGoal > PATHFIND_CELL_SIZE_F * 8.0f && m_blockedFrames > 6 && speed < myMaxSpeed * 0.25f)
+								{
+									speed = myMaxSpeed * 0.25f;
+								}
+							}
+							else
+							{
+								blocked = FALSE;
+							}
+							m_bumpSpeedLimit = FAST_AS_POSSIBLE;
+
+							const Bool onBridge = (getObject()->getLayer() > LAYER_GROUND);
+							if (!onBridge && TheGameLogic && (TheGameLogic->getFrame() % 10u) == 0u && onPathDistToGoal > PATHFIND_CELL_SIZE_F * 5.0f)
+								TheAI->pathfinder()->noteFlowCongestion(*getObject()->getPosition());
+						}
+						else if (blocked && speed>m_curMaxBlockedSpeed)
 						{
 							speed = m_curMaxBlockedSpeed;
 							if (m_bumpSpeedLimit>speed) {

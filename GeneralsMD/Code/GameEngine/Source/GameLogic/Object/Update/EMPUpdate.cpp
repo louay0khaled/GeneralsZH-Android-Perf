@@ -310,6 +310,17 @@ void EMPUpdate::doDisableAttack()
 					for (UnsignedInt e = 0 ; e < emitterCount; ++e)
 					{
 
+#if RETAIL_COMPATIBLE_CRC
+						// TheSuperHackers @fix The particle system is now decoupled from the logic crc
+						// and the side effects on the logic random seed values are preserved for retail compatibility.
+						{
+							Coord3D offs = {0,0,0};
+							curVictim->getGeometryInfo().makeRandomOffsetWithinFootprint( offs, LogicRandomValueClass() );
+							GameLogicRandomValue(3, victimHeight);
+							GameLogicRandomValue(1, 100);
+						}
+#endif
+
 						ParticleSystem *sys = TheParticleSystemManager->createParticleSystem(tmp);
 
 						if (sys)
@@ -472,12 +483,11 @@ UpdateSleepTime LeafletDropBehavior::update()
     // start shoveling out those leaflets, boys.
 	  const LeafletDropBehaviorModuleData *data = getLeafletDropBehaviorModuleData();
 	  const ParticleSystemTemplate *tmp = data->m_leafletFXParticleSystem;
-	  if (tmp)
+	  ParticleSystem *sys = TheParticleSystemManager->createParticleSystem(tmp);
+	  if (sys)
 	  {
-		  ParticleSystem *sys = TheParticleSystemManager->createParticleSystem(tmp);
-		  if (sys)
-			  sys->attachToObject(getObject());
-    }
+		  sys->attachToObject(getObject());
+	  }
 
     m_fxFired = TRUE; // hey, at least we tried.
   }

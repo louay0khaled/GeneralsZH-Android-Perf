@@ -304,6 +304,41 @@ jobs:
             main_hook file_redirect_hook gsl_alloc_hook hook_impl -- -k 0 2>&1 | tee logs/build_android.log
           ccache --show-stats
 
+      # GeneralsX @feature Android CI 08/12/2026 The 60 Hz engine. The sim tick
+      # rate is a compile-time enum (WWSyncPerSecond), so the launcher's
+      # Simulation Rate setting needs a second engine build to switch to:
+      # SAGE_HIGH_FPS_SIM=ON, packaged as libmain60.so next to the 30 Hz
+      # libmain.so (package-android-zh.sh stages it when GX_SECOND_GAME_LIB
+      # is set). 60 Hz matches the GeneralsOnline Windows client (crossplay);
+      # 30 Hz stays the default and the weak-phone perf target. A separate
+      # build dir keeps the 30 Hz tree (and its deterministic libmain.so
+      # path) untouched; ccache is shared, macro-differing TUs simply miss.
+      - name: Configure CMake (Android, 60Hz engine)
+        run: |
+          set -o pipefail
+          cmake --preset android-vulkan-60 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DANDROID_CI_BUILD_NUMBER=${{ github.run_number }} \
+            2>&1 | tee logs/configure_android_60.log
+
+      - name: Build 60Hz engine (libmain60.so)
+        run: |
+          set -euo pipefail
+          cmake --build build/android-vulkan-60 --target z_generals -- -k 0 2>&1 | tee logs/build_android_60.log
+          GAME_LIB_60="build/android-vulkan-60/GeneralsMD/Code/Main/libmain.so"
+          if [ ! -f "$GAME_LIB_60" ]; then echo "::error::60Hz libmain.so not found at $GAME_LIB_60"; exit 1; fi
+          mkdir -p build/dual-hz
+          cp "$GAME_LIB_60" build/dual-hz/libmain60.so
+          echo "GX_SECOND_GAME_LIB=${{ github.workspace }}/build/dual-hz/libmain60.so" >> "$GITHUB_ENV"
+          BASE_LIB_60="$(find build/android-vulkan-60 -name libgenerals.so -not -path "*/_deps/*" 2>/dev/null | head -1)"
+          if [ -n "$BASE_LIB_60" ]; then
+            cp "$BASE_LIB_60" build/dual-hz/libgenerals60.so
+            echo "GX_SECOND_BASE_GAME_LIB=${{ github.workspace }}/build/dual-hz/libgenerals60.so" >> "$GITHUB_ENV"
+            echo "Staged base-game 60Hz engine: libgenerals60.so"
+          fi
+          ccache --show-stats
+
       - name: Verify artifacts
         run: |
           set -euo pipefail
@@ -390,6 +425,29 @@ jobs:
             echo "::warning::libmain.so yielded only ${SYMS} symbols -- crash logs from this build will not symbolize."
           fi
           gzip -9 "$OUT"
+          # GeneralsX @bugfix Android CI 08/12/2026 Same treatment for the
+          # 60 Hz engine: its symbol table is collected here, before the
+          # strip step below removes its debug sections, so 60 Hz crash
+          # logs symbolize exactly like 30 Hz ones.
+          LIB60="build/dual-hz/libmain60.so"
+          if [ -f "$LIB60" ]; then
+            OUT60="symbols/libmain60-run${{ github.run_number }}.symbols.txt"
+            BUILD_ID60="$(readelf -n "$LIB60" 2>/dev/null | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p' | head -1)"
+            {
+              echo "# libmain60.so symbols -- run ${{ github.run_number }}, commit ${{ github.sha }}"
+              echo "# Match this BuildID against the tombstone's before trusting any address."
+              echo "# BuildID: ${BUILD_ID60:-UNKNOWN}"
+              "$TOOLS/llvm-readelf" --notes --program-headers "$LIB60"
+              echo "# --- defined symbols: address size type name ---"
+              "$TOOLS/llvm-nm" --defined-only --numeric-sort --print-size --demangle "$LIB60"
+            } > "$OUT60"
+            SYMS60=$("$TOOLS/llvm-nm" --defined-only "$LIB60" 2>/dev/null | wc -l)
+            echo "Symbols captured (60Hz): ${SYMS60}"
+            if [ "${SYMS60}" -lt 1000 ]; then
+              echo "::warning::libmain60.so yielded only ${SYMS60} symbols -- 60Hz crash logs from this build will not symbolize."
+            fi
+            gzip -9 "$OUT60"
+          fi
           ls -la symbols/
 
       # GeneralsX @bugfix Android CI 06/08/2026 CI never stripped debug
@@ -408,7 +466,14 @@ jobs:
       - name: Strip debug symbols
         run: |
           STRIP="$(ls "${ANDROID_NDK_HOME}"/toolchains/llvm/prebuilt/*/bin/llvm-strip | head -1)"
+          # GeneralsX @bugfix Android CI 08/12/2026 The dual-hz second
+          # engines (build/dual-hz/libmain60.so, libgenerals60.so) must be
+          # stripped too: run #27 shipped libmain60.so with full DWARF
+          # (294MB) because this list never named it, inflating the APK
+          # to 142MB. Their symbol tables were collected in the step above.
           for lib in "build/${{ env.PRESET }}/GeneralsMD/Code/Main/libmain.so" \
+                     "build/dual-hz/libmain60.so" \
+                     "build/dual-hz/libgenerals60.so" \
                      "build/${{ env.PRESET }}/_deps/sdl3-build/libSDL3.so" \
                      "build/${{ env.PRESET }}/_deps/sdl3_image-build/libSDL3_image.so" \
                      "build/${{ env.PRESET }}/_deps/openal_soft-build/libopenal.so" \
@@ -473,8 +538,16 @@ jobs:
           unzip -q "${APK}" 'lib/arm64-v8a/*' -d "${WORKDIR}"
           echo "Packaged libraries:"
           ls "${WORKDIR}/lib/arm64-v8a/"
-          NEEDED="$("${READELF}" -d "${WORKDIR}/lib/arm64-v8a/libmain.so" | grep NEEDED | sed -E 's/.*\[(.*)\]/\1/')"
+          # GeneralsX @feature Android CI 08/12/2026 The dual-hz APK must carry
+          # libmain60.so (the launcher's 60 Hz choice loads it by name), and
+          # its DT_NEEDED set must be satisfied exactly like libmain.so's.
+          if [ ! -f "${WORKDIR}/lib/arm64-v8a/libmain60.so" ]; then
+            echo "::error::libmain60.so is not packaged in the APK — the launcher's 60 Hz Simulation Rate would fail to load"
+            exit 1
+          fi
           missing=0
+          for game_lib in libmain.so libmain60.so; do
+          NEEDED="$("${READELF}" -d "${WORKDIR}/lib/arm64-v8a/${game_lib}" | grep NEEDED | sed -E 's/.*\[(.*)\]/\1/')"
           for lib in ${NEEDED}; do
             case "${lib}" in
               libc.so|libm.so|libdl.so|liblog.so|libandroid.so|libGLESv*|libEGL.so|libvulkan.so|libOpenSLES.so|libaaudio.so|libmediandk.so|libcamera2ndk.so|libjnigraphics.so|libnativewindow.so|libsync.so|libz.so)
@@ -483,16 +556,17 @@ jobs:
                              # backend, missing from this allowlist — see docs/port/ANDROID_PORT.md)
             esac
             if [ ! -f "${WORKDIR}/lib/arm64-v8a/${lib}" ]; then
-              echo "::error::libmain.so needs '${lib}' at runtime but it is not packaged in the APK"
+              echo "::error::${game_lib} needs '${lib}' at runtime but it is not packaged in the APK"
               missing=1
             fi
+          done
           done
           rm -rf "${WORKDIR}"
           if [ "${missing}" -ne 0 ]; then
             echo "::error::APK is missing required native libraries — it would crash with dlopen failed on any real device."
             exit 1
           fi
-          echo "OK: every DT_NEEDED of libmain.so is present in the APK."
+          echo "OK: every DT_NEEDED of libmain.so and libmain60.so is present in the APK."
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
@@ -584,14 +658,26 @@ jobs:
       # kick in on their own. First pass scoped cleanup only to same-branch
       # artifacts and left main/other branches' old builds untouched, which
       # turned out to be most of the remaining quota (main alone had ~30
-      # same-day runs with live artifacts). Sweep the WHOLE repository now:
-      # for every branch this workflow has ever run on, keep only its most
-      # recent run's artifacts and delete every other run's, regardless of
-      # which branch triggered the current run. gh/GITHUB_TOKEN are
-      # preinstalled/preauthenticated on every GitHub-hosted runner;
-      # `actions: write` above is what authorizes the delete call itself.
-      # Best-effort throughout: a delete failing (already expired, already
-      # deleted by a concurrent run) must not fail the build.
+      # same-day runs with live artifacts). Sweep this workflow's artifacts
+      # repository-wide: for every branch this workflow has ever run on,
+      # keep only its most recent run's artifacts and delete every other
+      # run's, regardless of which branch triggered the current run.
+      # gh/GITHUB_TOKEN are preinstalled/preauthenticated on every
+      # GitHub-hosted runner; `actions: write` above is what authorizes
+      # the delete call itself. Best-effort throughout: a delete failing
+      # (already expired, already deleted by a concurrent run) must not
+      # fail the build.
+      # The sweep is scoped to THIS workflow's runs only, and the current
+      # run's own artifacts are always excluded. Computing the per-branch
+      # "latest run" across all workflows let a parallel workflow run on
+      # the same branch (GeneralsX CI starts with every PR push and gets
+      # the next run id) make a just-uploaded APK look superseded:
+      # Build Android #15's APK was deleted by its own job, and #17's APK
+      # (protected by the current-run exclusion) was then deleted by a
+      # stale run #16 still executing the old cross-workflow script.
+      # Scoping to this workflow's runs means the newest Build Android
+      # run's artifacts are always the ones kept, whichever run's cleanup
+      # executes last, and other workflows' artifacts are never touched.
       - name: Delete superseded artifacts across all branches
         if: always()
         env:
@@ -599,9 +685,17 @@ jobs:
         run: |
           set -euo pipefail
           declare -A latest_run
+          declare -A own_run
+
+          while read -r run_id; do
+            [ -z "${run_id}" ] && continue
+            own_run["${run_id}"]=1
+          done < <(gh api "repos/${{ github.repository }}/actions/workflows/build-android.yml/runs" --paginate \
+            --jq '.workflow_runs[].id')
 
           while IFS=$'\t' read -r branch run_id; do
             [ -z "${branch}" ] && continue
+            [ -z "${own_run[$run_id]:-}" ] && continue
             if [ -z "${latest_run[$branch]:-}" ] || [ "${run_id}" -gt "${latest_run[$branch]}" ]; then
               latest_run[$branch]="${run_id}"
             fi
@@ -612,7 +706,8 @@ jobs:
             --jq '.artifacts[] | [(.workflow_run.head_branch // ""), .workflow_run.id, .id] | @tsv' \
           | while IFS=$'\t' read -r branch run_id artifact_id; do
               [ -z "${branch}" ] && continue
-              if [ "${run_id}" != "${latest_run[$branch]:-}" ]; then
+              [ -z "${own_run[$run_id]:-}" ] && continue
+              if [ "${run_id}" != "${latest_run[$branch]:-}" ] && [ "${run_id}" != "${{ github.run_id }}" ]; then
                 echo "Deleting old artifact ${artifact_id} (branch ${branch}, run ${run_id}, latest for that branch is ${latest_run[$branch]})"
                 gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/${artifact_id}" || true
               fi

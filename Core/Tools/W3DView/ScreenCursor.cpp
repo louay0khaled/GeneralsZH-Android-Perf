@@ -32,6 +32,7 @@
 
 
 #include "StdAfx.h"
+#include "WW3D2/Renderer.h"
 #include "ScreenCursor.h"
 #include "Utils.h"
 #include "ww3d.h"
@@ -296,12 +297,12 @@ ScreenCursorClass::Render (RenderInfoClass &rinfo)
 	/*
 	** Apply the shader and material
 	*/
-	DX8Wrapper::Set_Material(m_pVertMaterial);
-	DX8Wrapper::Set_Shader(ShaderClass::_PresetATestBlend2DShader);
-	DX8Wrapper::Set_Texture(0,m_pTexture);
+	Renderer::Set_Material(m_pVertMaterial);
+	Renderer::Set_Shader(ShaderClass::_PresetATestBlend2DShader);
+	Renderer::Set_Texture(0,m_pTexture);
 
-	DX8Wrapper::Set_Vertex_Buffer(vbaccess);
-	DX8Wrapper::Set_Index_Buffer(ibaccess,0);
+	Renderer::Set_Vertex_Buffer(vbaccess);
+	Renderer::Set_Index_Buffer(ibaccess,0);
 
 	SphereClass sphere;
 	Get_Obj_Space_Bounding_Sphere(sphere);

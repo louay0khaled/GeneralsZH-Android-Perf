@@ -19,8 +19,12 @@
 #pragma once
 
 #include "refcount.h"
+
+// GeneralsX @bugfix Muse 06/12/2026 Include Lib/PathUtil.h (upstream WWCommon.h does): it provides getFileName, used by FileTransfer.cpp and other GameEngine TUs (Android CI: use of undeclared identifier 'getFileName').
+#include <Lib/PathUtil.h>
 #include "STLUtils.h"
-#include "stringex.h"
+// GeneralsX @bugfix Muse 06/12/2026 Use the Utility copy like upstream GeneralsX (WWCommon.h): the old WWLib copy and the Utility copy both define strlen_t/strlcpy_t/etc, so TUs including both got redefinitions (Android CI: redefinition of 'strlen_t' in WorldHeightMap.cpp). Upstream has no WWLib copy at all.
+#include "Utility/stringex.h"
 #include <Utility/stdio_adapter.h>
 #include <rts/profile.h>
 
