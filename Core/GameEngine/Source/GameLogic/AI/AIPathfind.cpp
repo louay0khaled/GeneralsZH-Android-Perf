@@ -7694,7 +7694,7 @@ Bool Pathfinder::isPathStillPassable( const Object *obj, Path *path )
 {
 	if (!obj || !path || !path->getFirstNode())
 		return false;
-	AIUpdateInterface *ai = obj->getAIUpdateInterface();
+	const AIUpdateInterface *ai = obj->getAIUpdateInterface();
 	if (!ai)
 		return false;
 	const LocomotorSurfaceTypeMask surfaces = ai->getLocomotorSet().getValidSurfaces();
